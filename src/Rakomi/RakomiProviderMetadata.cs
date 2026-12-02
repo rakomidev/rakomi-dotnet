@@ -6,8 +6,9 @@ using System.Text.Json;
 namespace Rakomi;
 
 /// <summary>
-/// The OpenID Provider metadata of an issuer, read from its <c>/.well-known/openid-configuration</c> document
-/// (OpenID Connect Discovery 1.0, section 3). Every URL in it has been checked to be an absolute HTTPS URL.
+/// The metadata of an issuer, read from its OAuth 2.0 Authorization Server Metadata (RFC 8414, section 2) or,
+/// when that cannot be fetched, its <c>/.well-known/openid-configuration</c> document (OpenID Connect Discovery 1.0,
+/// section 3). Every URL in it has been checked to be an absolute HTTPS URL.
 /// </summary>
 public sealed class RakomiProviderMetadata
 {
@@ -42,10 +43,10 @@ public sealed class RakomiProviderMetadata
     /// <summary>The <c>response_types_supported</c> member.</summary>
     public required IReadOnlyList<string> ResponseTypesSupported { get; init; }
 
-    /// <summary>The <c>subject_types_supported</c> member.</summary>
+    /// <summary>The <c>subject_types_supported</c> member; empty if RFC 8414 metadata does not publish it.</summary>
     public required IReadOnlyList<string> SubjectTypesSupported { get; init; }
 
-    /// <summary>The <c>id_token_signing_alg_values_supported</c> member.</summary>
+    /// <summary>The <c>id_token_signing_alg_values_supported</c> member; empty if RFC 8414 metadata does not publish it.</summary>
     public required IReadOnlyList<string> IdTokenSigningAlgValuesSupported { get; init; }
 
     /// <summary>The <c>scopes_supported</c> member; empty if not published.</summary>
