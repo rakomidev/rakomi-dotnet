@@ -12,13 +12,16 @@ namespace Rakomi;
 
 /// <summary>
 /// OpenID Connect discovery (OpenID Connect Discovery 1.0, RFC 8414) for a Rakomi issuer such as
-/// <c>https://api.rakomi.com</c>.
+/// <c>https://api.rakomi.com/t/tn_…</c>.
 /// </summary>
 /// <remarks>
 /// Discovery fetches <c>{issuer}/.well-known/openid-configuration</c>, checks that its <c>issuer</c> member is
 /// equal to the issuer it was called with, that the required members are present and that every published URL
 /// is an absolute HTTPS URL, then fetches the JSON Web Key Set at <c>jwks_uri</c>. Only HTTPS is used, a
 /// response may not redirect, a document may be at most 1 MiB, and the whole call has a timeout.
+/// There is no default issuer: pass the issuer of the environment whose tokens you accept, exactly as its tokens
+/// carry it in <c>iss</c>. <c>https://api.rakomi.com</c> on its own is the issuer of the Rakomi platform, not of
+/// your tenant, and its keys never verify your tokens.
 /// </remarks>
 public static class RakomiDiscovery
 {
@@ -45,7 +48,7 @@ public static class RakomiDiscovery
     /// Discovers the provider metadata and the JSON Web Key Set of <paramref name="issuer"/> with a shared
     /// <see cref="HttpClient"/> that does not follow redirects, and <see cref="DefaultTimeout"/>.
     /// </summary>
-    /// <param name="issuer">The issuer, for example <c>https://api.rakomi.com</c>. It must be an absolute HTTPS URL
+    /// <param name="issuer">The issuer, for example <c>https://api.rakomi.com/t/tn_…</c>. It must be an absolute HTTPS URL
     /// without a query or fragment, and the document's <c>issuer</c> must equal it exactly.</param>
     /// <param name="cancellationToken">Cancels the call.</param>
     /// <exception cref="ArgumentNullException"><paramref name="issuer"/> is null.</exception>
@@ -58,7 +61,7 @@ public static class RakomiDiscovery
     /// Discovers the provider metadata and the JSON Web Key Set of <paramref name="issuer"/> with the given
     /// <see cref="HttpClient"/> and timeout.
     /// </summary>
-    /// <param name="issuer">The issuer, for example <c>https://api.rakomi.com</c>. It must be an absolute HTTPS URL
+    /// <param name="issuer">The issuer, for example <c>https://api.rakomi.com/t/tn_…</c>. It must be an absolute HTTPS URL
     /// without a query or fragment, and the document's <c>issuer</c> must equal it exactly.</param>
     /// <param name="httpClient">The client the requests go through. A response whose final URL is not HTTPS is
     /// refused, whatever the client's redirect setting.</param>

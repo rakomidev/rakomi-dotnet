@@ -9,7 +9,7 @@ dotnet add package Rakomi
 ```csharp
 using Rakomi;
 
-RakomiDiscoveryResult result = await RakomiDiscovery.DiscoverAsync(new Uri("https://api.rakomi.com"));
+RakomiDiscoveryResult result = await RakomiDiscovery.DiscoverAsync(new Uri("https://api.rakomi.com/t/tn_…"));
 
 Console.WriteLine(result.Metadata.TokenEndpoint);
 foreach (RakomiJsonWebKey key in result.Keys.Keys)
@@ -17,6 +17,10 @@ foreach (RakomiJsonWebKey key in result.Keys.Keys)
     Console.WriteLine($"{key.KeyId} {key.KeyType} {key.Algorithm}");
 }
 ```
+
+The issuer is the one of the environment whose tokens you accept, exactly as its tokens carry it in `iss`.
+There is no default: `https://api.rakomi.com` on its own is the issuer of the Rakomi platform, not of your
+tenant, and its keys never verify your tokens.
 
 `DiscoverAsync` fetches `{issuer}/.well-known/openid-configuration` and the JSON Web Key Set at its
 `jwks_uri`, and throws `RakomiDiscoveryException` unless:
@@ -32,7 +36,7 @@ An overload takes your own `HttpClient` and timeout:
 
 ```csharp
 RakomiDiscoveryResult result = await RakomiDiscovery.DiscoverAsync(
-    new Uri("https://api.rakomi.com"), httpClient, TimeSpan.FromSeconds(5), cancellationToken);
+    new Uri("https://api.rakomi.com/t/tn_…"), httpClient, TimeSpan.FromSeconds(5), cancellationToken);
 ```
 
 This package does not validate tokens; the keys it returns are the input for that.
