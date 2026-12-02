@@ -11,9 +11,9 @@ namespace Rakomi.Tests;
 
 public sealed class RakomiDiscoveryTests
 {
-    private const string Issuer = "https://api.rakomi.com";
-    private const string ConfigUrl = "https://api.rakomi.com/.well-known/openid-configuration";
-    private const string JwksUrl = "https://api.rakomi.com/.well-known/jwks.json";
+    private const string Issuer = "https://api.rakomi.com/t/tn_0123456789abcdef0123456789abcdef";
+    private const string ConfigUrl = Issuer + "/.well-known/openid-configuration";
+    private const string JwksUrl = Issuer + "/.well-known/jwks.json";
 
     private static readonly TimeSpan Timeout = TimeSpan.FromSeconds(5);
 
@@ -101,8 +101,9 @@ public sealed class RakomiDiscoveryTests
 
     [Theory]
     [InlineData("https://evil.example.com")]
-    [InlineData("https://api.rakomi.com/")]
-    [InlineData("https://API.rakomi.com")]
+    [InlineData("https://api.rakomi.com")]
+    [InlineData(Issuer + "/")]
+    [InlineData("https://API.rakomi.com/t/tn_0123456789abcdef0123456789abcdef")]
     public async Task Refuses_a_document_naming_another_issuer(string documentIssuer)
     {
         JsonObject configuration = Configuration();
