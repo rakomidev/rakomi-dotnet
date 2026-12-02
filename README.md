@@ -4,7 +4,7 @@
 
 | Package | What it does |
 |---|---|
-| [`Rakomi`](src/Rakomi/README.md) | OpenID Connect discovery: fetches and validates the provider metadata and JSON Web Key Set of a Rakomi issuer. |
+| [`Rakomi`](src/Rakomi/README.md) | RFC 8414 and OpenID Connect discovery: fetches and validates the metadata and JSON Web Key Set of a Rakomi issuer. |
 | [`Rakomi.Sdk`](src/Rakomi.Sdk/README.md) | The Rakomi SDK. Early release: it currently brings in `Rakomi`. |
 
 Both target .NET 8 and later.

@@ -2,6 +2,7 @@
 using System;
 using System.Collections.Generic;
 using System.IO;
+using System.Net;
 using System.Net.Http;
 using System.Net.Http.Headers;
 using System.Text.Json;
@@ -11,13 +12,15 @@ using System.Threading.Tasks;
 namespace Rakomi;
 
 /// <summary>
-/// OpenID Connect discovery (OpenID Connect Discovery 1.0, RFC 8414) for a Rakomi issuer such as
+/// Authorization server metadata discovery (RFC 8414, OpenID Connect Discovery 1.0) for a Rakomi issuer such as
 /// <c>https://api.rakomi.com/t/tn_…</c>.
 /// </summary>
 /// <remarks>
-/// Discovery fetches <c>{issuer}/.well-known/openid-configuration</c>, checks that its <c>issuer</c> member is
-/// equal to the issuer it was called with, that the required members are present and that every published URL
-/// is an absolute HTTPS URL, then fetches the JSON Web Key Set at <c>jwks_uri</c>. Only HTTPS is used, a
+/// Discovery reads the issuer's metadata from the first of <see cref="DiscoveryUris"/> that answers: its OAuth 2.0
+/// Authorization Server Metadata (RFC 8414), then its OpenID Connect discovery document. A document that cannot be
+/// fetched or read moves on to the next one. The document read must have an <c>issuer</c> member equal to the
+/// issuer discovery was called with, or discovery stops; it must also carry the required members and publish
+/// absolute HTTPS URLs only. Then discovery fetches the JSON Web Key Set at <c>jwks_uri</c>. Only HTTPS is used, a
 /// response may not redirect, a document may be at most 1 MiB, and the whole call has a timeout.
 /// There is no default issuer: pass the issuer of the environment whose tokens you accept, exactly as its tokens
 /// carry it in <c>iss</c>. <c>https://api.rakomi.com</c> on its own is the issuer of the Rakomi platform, not of
@@ -31,6 +34,8 @@ public static class RakomiDiscovery
     internal const int MaxDocumentBytes = 1024 * 1024;
 
     private const string WellKnownPath = "/.well-known/openid-configuration";
+
+    private const string AuthorizationServerWellKnownPath = "/.well-known/oauth-authorization-server";
 
     private static readonly string[] PrivateKeyMembers = { "d", "p", "q", "dp", "dq", "qi", "k" };
 
@@ -85,15 +90,43 @@ public static class RakomiDiscovery
         }
 
         string expectedIssuer = ValidateIssuer(issuer);
-        Uri configurationUri = new(expectedIssuer.TrimEnd('/') + WellKnownPath, UriKind.Absolute);
+        IReadOnlyList<Uri> discoveryUris = DiscoveryUris(issuer);
 
         using CancellationTokenSource timeoutSource = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken);
         timeoutSource.CancelAfter(timeout);
 
         try
         {
-            using JsonDocument configuration = await GetJsonAsync(httpClient, configurationUri, timeoutSource.Token).ConfigureAwait(false);
-            RakomiProviderMetadata metadata = ParseMetadata(configuration.RootElement, expectedIssuer);
+            RakomiProviderMetadata? metadata = null;
+            RakomiDiscoveryException? lastError = null;
+            for (int i = 0; i < discoveryUris.Count && metadata is null; i++)
+            {
+                JsonDocument configuration;
+                try
+                {
+                    configuration = await GetJsonAsync(httpClient, discoveryUris[i], timeoutSource.Token).ConfigureAwait(false);
+                }
+                catch (RakomiDiscoveryException ex)
+                {
+                    if (ex.StatusCode != HttpStatusCode.NotFound)
+                    {
+                        lastError = ex;
+                    }
+
+                    continue;
+                }
+
+                using (configuration)
+                {
+                    metadata = ParseMetadata(configuration.RootElement, expectedIssuer, openIdConfiguration: i == 1);
+                }
+            }
+
+            if (metadata is null)
+            {
+                throw lastError ?? new RakomiDiscoveryException(
+                    $"No discovery document was found for {expectedIssuer}.", HttpStatusCode.NotFound);
+            }
 
             using JsonDocument jwks = await GetJsonAsync(httpClient, metadata.JwksUri, timeoutSource.Token).ConfigureAwait(false);
             RakomiJsonWebKeySet keys = ParseKeySet(jwks.RootElement);
@@ -104,6 +137,30 @@ public static class RakomiDiscovery
         {
             throw new RakomiDiscoveryException($"Discovery of {expectedIssuer} timed out after {timeout.TotalSeconds:0.###} s.", ex);
         }
+    }
+
+    /// <summary>
+    /// The discovery document URLs of <paramref name="issuer"/>, in the order discovery tries them: the OAuth 2.0
+    /// Authorization Server Metadata URL (RFC 8414, section 3.1), with the well-known segment between the host and
+    /// the issuer's path (<c>https://host/.well-known/oauth-authorization-server/t/x</c> for the issuer
+    /// <c>https://host/t/x</c>), then the OpenID Connect discovery URL, with the segment appended
+    /// (<c>https://host/t/x/.well-known/openid-configuration</c>).
+    /// </summary>
+    /// <param name="issuer">The issuer: an absolute HTTPS URL without a query, fragment or user information.</param>
+    /// <exception cref="ArgumentNullException"><paramref name="issuer"/> is null.</exception>
+    /// <exception cref="RakomiDiscoveryException"><paramref name="issuer"/> is not an acceptable issuer.</exception>
+    public static IReadOnlyList<Uri> DiscoveryUris(Uri issuer)
+    {
+        ArgumentNullException.ThrowIfNull(issuer);
+        string trimmed = ValidateIssuer(issuer).TrimEnd('/');
+        int pathStart = trimmed.IndexOf('/', "https://".Length);
+        string origin = pathStart < 0 ? trimmed : trimmed[..pathStart];
+        string path = pathStart < 0 ? string.Empty : trimmed[pathStart..];
+        return new[]
+        {
+            new Uri(origin + AuthorizationServerWellKnownPath + path, UriKind.Absolute),
+            new Uri(trimmed + WellKnownPath, UriKind.Absolute),
+        };
     }
 
     private static string ValidateIssuer(Uri issuer)
@@ -192,7 +249,7 @@ public static class RakomiDiscovery
         }
     }
 
-    internal static RakomiProviderMetadata ParseMetadata(JsonElement root, string expectedIssuer)
+    internal static RakomiProviderMetadata ParseMetadata(JsonElement root, string expectedIssuer, bool openIdConfiguration = true)
     {
         if (root.ValueKind != JsonValueKind.Object)
         {
@@ -217,8 +274,12 @@ public static class RakomiDiscovery
             EndSessionEndpoint = OptionalHttpsUri(root, "end_session_endpoint"),
             DeviceAuthorizationEndpoint = OptionalHttpsUri(root, "device_authorization_endpoint"),
             ResponseTypesSupported = RequiredStringArray(root, "response_types_supported"),
-            SubjectTypesSupported = RequiredStringArray(root, "subject_types_supported"),
-            IdTokenSigningAlgValuesSupported = RequiredStringArray(root, "id_token_signing_alg_values_supported"),
+            SubjectTypesSupported = openIdConfiguration
+                ? RequiredStringArray(root, "subject_types_supported")
+                : OptionalStringArray(root, "subject_types_supported"),
+            IdTokenSigningAlgValuesSupported = openIdConfiguration
+                ? RequiredStringArray(root, "id_token_signing_alg_values_supported")
+                : OptionalStringArray(root, "id_token_signing_alg_values_supported"),
             ScopesSupported = OptionalStringArray(root, "scopes_supported"),
             GrantTypesSupported = OptionalStringArray(root, "grant_types_supported"),
             CodeChallengeMethodsSupported = OptionalStringArray(root, "code_challenge_methods_supported"),
