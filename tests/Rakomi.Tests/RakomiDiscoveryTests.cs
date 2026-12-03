@@ -231,7 +231,7 @@ public sealed class RakomiDiscoveryTests
         RakomiDiscoveryException ex = await Assert.ThrowsAsync<RakomiDiscoveryException>(
             () => Discover(handler, timeout: TimeSpan.FromMilliseconds(100)));
         Assert.Contains("timed out", ex.Message, StringComparison.Ordinal);
-        Assert.IsAssignableFrom<OperationCanceledException>(ex.InnerException);
+        Assert.Null(ex.InnerException);
     }
 
     [Fact]

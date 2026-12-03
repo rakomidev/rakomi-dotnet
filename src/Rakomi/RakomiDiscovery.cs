@@ -180,9 +180,10 @@ public static class RakomiDiscovery
 
             return new RakomiDiscoveryResult(metadata, keys);
         }
-        catch (OperationCanceledException ex) when (!cancellationToken.IsCancellationRequested)
+        catch (OperationCanceledException) when (!cancellationToken.IsCancellationRequested)
         {
-            throw new RakomiDiscoveryException($"Discovery of {Show(expectedIssuer)} timed out after {timeout.TotalSeconds:0.###} s.", ex);
+            // No InnerException: an exception a handler threw on cancellation can name the jwks_uri host.
+            throw new RakomiDiscoveryException($"Discovery of {Show(expectedIssuer)} timed out after {timeout.TotalSeconds:0.###} s.");
         }
     }
 
