@@ -428,6 +428,22 @@ public sealed class RakomiDiscoveryTests
     }
 
     [Theory]
+    [InlineData("{\"a\":" + "[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[")]
+    [InlineData("{\"a\":\"\\ud800\"}")]
+    public async Task An_object_that_is_not_utf8_falls_through_before_the_scan(string body)
+    {
+        // The UTF-8 check runs before the scan: a body that is not UTF-8 is unreadable even when it starts as an
+        // object the scan would refuse (too deep, unpaired surrogate escape).
+        byte[] bytes = [.. System.Text.Encoding.UTF8.GetBytes(body), (byte)'"', 0xFF, (byte)'"'];
+        FakeHandler handler = Valid().Bytes(MetadataUrl, bytes);
+
+        RakomiDiscoveryResult result = await Discover(handler);
+
+        Assert.Equal(Issuer, result.Metadata.Issuer);
+        Assert.Equal(new[] { new Uri(MetadataUrl), new Uri(ConfigUrl), new Uri(JwksUrl) }, handler.Requests);
+    }
+
+    [Theory]
     [InlineData(65)]
     [InlineData(200)]
     [InlineData(100_000)]
