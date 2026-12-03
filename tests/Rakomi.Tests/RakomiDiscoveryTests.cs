@@ -259,8 +259,64 @@ public sealed class RakomiDiscoveryTests
     {
         FakeHandler handler = new FakeHandler().Route(ConfigUrl, (_, _) => throw new HttpRequestException("connection refused"));
 
+        await Assert.ThrowsAsync<RakomiDiscoveryException>(() => Discover(handler));
+    }
+
+    public static TheoryData<string> FailingHandlers() => new() { "http", "io", "custom" };
+
+    private static Exception HandlerFailure(string kind, string url) => kind switch
+    {
+        "http" => new HttpRequestException(HttpRequestError.ConnectionError, "Connection refused (secret.example:443) " + url),
+        "io" => new System.IO.IOException("Unable to read data from the transport connection to " + url),
+        _ => new UriFormatException("custom handler failure for " + url),
+    };
+
+    [Theory]
+    [MemberData(nameof(FailingHandlers))]
+    public async Task A_failed_discovery_request_never_carries_the_handler_exception(string kind)
+    {
+        FakeHandler handler = new FakeHandler()
+            .Route(MetadataUrl, (_, _) => throw HandlerFailure(kind, MetadataUrl))
+            .Route(ConfigUrl, (_, _) => throw HandlerFailure(kind, ConfigUrl));
+
         RakomiDiscoveryException ex = await Assert.ThrowsAsync<RakomiDiscoveryException>(() => Discover(handler));
-        Assert.IsType<HttpRequestException>(ex.InnerException);
+        Assert.Null(ex.InnerException);
+        Assert.DoesNotContain("secret.example", ex.ToString(), StringComparison.Ordinal);
+        Assert.DoesNotContain("custom handler failure", ex.ToString(), StringComparison.Ordinal);
+        Assert.DoesNotContain("transport connection", ex.ToString(), StringComparison.Ordinal);
+        Assert.Equal(new[] { new Uri(MetadataUrl), new Uri(ConfigUrl) }, handler.Requests);
+    }
+
+    [Theory]
+    [MemberData(nameof(FailingHandlers))]
+    public async Task A_failed_key_set_request_never_carries_the_handler_exception(string kind)
+    {
+        FakeHandler handler = Valid().Route(JwksUrl, (_, _) => throw HandlerFailure(kind, JwksUrl));
+
+        RakomiDiscoveryException ex = await Assert.ThrowsAsync<RakomiDiscoveryException>(() => Discover(handler));
+        Assert.Null(ex.InnerException);
+        Assert.DoesNotContain(JwksUrl, ex.ToString(), StringComparison.Ordinal);
+        Assert.DoesNotContain("secret.example", ex.ToString(), StringComparison.Ordinal);
+    }
+
+    [Fact]
+    public async Task A_body_read_failure_never_carries_the_exception()
+    {
+        FakeHandler handler = new FakeHandler()
+            .Route(MetadataUrl, (request, _) => Task.FromResult(new HttpResponseMessage(HttpStatusCode.OK)
+            {
+                RequestMessage = request,
+                Content = new FailingContent(MetadataUrl),
+            }))
+            .Route(ConfigUrl, (request, _) => Task.FromResult(new HttpResponseMessage(HttpStatusCode.OK)
+            {
+                RequestMessage = request,
+                Content = new FailingContent(ConfigUrl),
+            }));
+
+        RakomiDiscoveryException ex = await Assert.ThrowsAsync<RakomiDiscoveryException>(() => Discover(handler));
+        Assert.Null(ex.InnerException);
+        Assert.DoesNotContain("transport connection", ex.ToString(), StringComparison.Ordinal);
     }
 
     [Fact]
