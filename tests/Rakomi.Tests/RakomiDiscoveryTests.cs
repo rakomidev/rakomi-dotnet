@@ -464,6 +464,64 @@ public sealed class RakomiDiscoveryTests
         Assert.Equal(AsOnly, handler.Requests);
     }
 
+    [Theory]
+    [InlineData("\\ud800")]
+    [InlineData("\\udc00")]
+    [InlineData("\\ud800A")]
+    [InlineData("\\uDBFF\\\\uDC00")]
+    public async Task An_authorization_server_object_with_an_unpaired_surrogate_stops_discovery(string escape)
+    {
+        string metadata = AuthorizationServerMetadata().ToJsonString();
+        foreach (string body in new[]
+        {
+            "{\"x\":\"" + escape + "\"," + metadata[1..],
+            "{\"" + escape + "\":1," + metadata[1..],
+            "{\"x\": ,\"" + escape + "\"",
+        })
+        {
+            FakeHandler handler = Valid().Json(MetadataUrl, body);
+
+            RakomiDiscoveryException ex = await Assert.ThrowsAsync<RakomiDiscoveryException>(() => Discover(handler));
+            Assert.Contains("unpaired surrogate", ex.Message, StringComparison.Ordinal);
+            Assert.Equal(AsOnly, handler.Requests);
+        }
+    }
+
+    [Theory]
+    [InlineData("\\ud83d\\ude00")]
+    [InlineData("\\\\ud800")]
+    [InlineData("\\\\\\\\")]
+    public async Task Paired_surrogates_and_escaped_backslashes_are_read(string value)
+    {
+        string body = "{\"x\":\"" + value + "\"," + AuthorizationServerMetadata().ToJsonString()[1..];
+        FakeHandler handler = Valid().Json(MetadataUrl, body);
+
+        RakomiDiscoveryResult result = await Discover(handler);
+
+        Assert.Equal(Issuer, result.Metadata.Issuer);
+        Assert.Equal(new[] { new Uri(MetadataUrl), new Uri(JwksUrl) }, handler.Requests);
+    }
+
+    [Fact]
+    public async Task An_unpaired_surrogate_in_the_key_set_stops_discovery()
+    {
+        FakeHandler handler = Valid(jwks: """{"keys":[{"kty":"RSA","kid":"\ud800"}]}""");
+
+        RakomiDiscoveryException ex = await Assert.ThrowsAsync<RakomiDiscoveryException>(() => Discover(handler));
+        Assert.Contains("unpaired surrogate", ex.Message, StringComparison.Ordinal);
+    }
+
+    [Fact]
+    public async Task An_array_with_an_unpaired_surrogate_falls_through()
+    {
+        FakeHandler handler = Valid().Json(MetadataUrl, "[\"\\ud800\"]");
+
+        RakomiDiscoveryResult result = await Discover(handler);
+
+        Assert.Equal(Issuer, result.Metadata.Issuer);
+        Assert.Equal(new[] { new Uri(MetadataUrl), new Uri(ConfigUrl), new Uri(JwksUrl) }, handler.Requests);
+    }
+
     [Fact]
     public async Task Brackets_inside_strings_do_not_count_as_depth()
     {

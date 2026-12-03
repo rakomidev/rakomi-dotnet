@@ -24,7 +24,7 @@ namespace Rakomi;
 /// OAuth 2.0 Authorization Server Metadata (RFC 8414), then its OpenID Connect discovery document. A document that cannot
 /// be fetched or read (a failed request, a status other than 200, a redirect, more than 1 MiB, invalid JSON, or JSON
 /// that is not an object) moves on to the next URL. A document that is a JSON object (also one that starts as an object
-/// and nests more than 64 levels deep, even when it is malformed) is checked, and any failed check stops discovery without trying the next URL: its <c>issuer</c> member must equal the issuer discovery was called
+/// and nests more than 64 levels deep or holds an unpaired surrogate escape, even when it is malformed) is checked, and any failed check stops discovery without trying the next URL: its <c>issuer</c> member must equal the issuer discovery was called
 /// with, character for character; it must carry the required members; and its known members must have the right type,
 /// every endpoint URL being an absolute HTTPS URL without user information. Then discovery fetches the JSON Web Key Set
 /// at <c>jwks_uri</c>. Plain HTTP is accepted only for a loopback issuer (<c>localhost</c>, <c>127.0.0.1</c> or
@@ -468,7 +468,8 @@ public static class RakomiDiscovery
     /// <summary>
     /// Parses a fetched body whose root must be a JSON object. A body that cannot be read as one (not UTF-8, not JSON,
     /// a root that is not an object) gives null and the reason in <paramref name="unreadable"/>. A body that starts
-    /// as an object and nests too deeply was received as an object, so it throws, malformed or not: discovery stops.
+    /// as an object and that <see cref="Refusal"/> refuses was received as an object, so it throws, malformed or not:
+    /// discovery stops.
     /// </summary>
     private static JsonDocument? ParseObject(byte[] body, string shown, out RakomiDiscoveryException? unreadable)
     {
@@ -476,6 +477,21 @@ public static class RakomiDiscovery
         if (!Utf8.IsValid(body))
         {
             unreadable = new RakomiDiscoveryException($"The document at {shown} is not valid UTF-8.");
+            return null;
+        }
+
+        ReadOnlySpan<byte> text = body.AsSpan().TrimStart(" \t\r\n"u8);
+        bool startsAsObject = !text.IsEmpty && text[0] == (byte)'{';
+        string? refusal = Refusal(text);
+        if (refusal is not null)
+        {
+            // A body that starts as an object was received as one: it stops discovery, malformed or not.
+            if (startsAsObject)
+            {
+                throw new RakomiDiscoveryException($"The document at {shown} is a JSON object {refusal}.");
+            }
+
+            unreadable = new RakomiDiscoveryException($"The document at {shown} is not valid JSON.");
             return null;
         }
 
@@ -487,11 +503,6 @@ public static class RakomiDiscovery
         catch (JsonException ex)
         {
             // The parser's message quotes the document, so only the position is kept.
-            if (IsObjectNestedTooDeep(body))
-            {
-                throw new RakomiDiscoveryException($"The document at {shown} is a JSON object nested too deeply.");
-            }
-
             unreadable = new RakomiDiscoveryException(
                 $"The document at {shown} is not valid JSON (line {ex.LineNumber + 1}, byte {ex.BytePositionInLine + 1}).");
             return null;
@@ -508,65 +519,80 @@ public static class RakomiDiscovery
     }
 
     /// <summary>
-    /// Whether <paramref name="body"/>, which <see cref="JsonDocument"/> refused, starts as a JSON object and opens more
-    /// arrays and objects inside one another than <see cref="JsonDocument.Parse(ReadOnlyMemory{byte}, JsonDocumentOptions)"/>
-    /// allows by default (64 levels), counting the brackets outside strings. The rest of the body need not be valid JSON: a document that
-    /// starts as an object was received as one, so it stops discovery even when it is also malformed.
+    /// Scans a body before parsing, so the answer does not depend on how far it is valid JSON. Gives why the parser
+    /// would refuse it although it may start as an object, or null: it opens more arrays and objects inside one another
+    /// than <see cref="JsonDocument.Parse(ReadOnlyMemory{byte}, JsonDocumentOptions)"/> allows by default (64 levels),
+    /// counting the brackets outside strings; or a string holds a <c>\u</c> escape of a UTF-16 surrogate that is not
+    /// half of a pair, which the parser accepts but no member name or string value can be read from.
     /// </summary>
-    private static bool IsObjectNestedTooDeep(byte[] body)
+    private static string? Refusal(ReadOnlySpan<byte> body)
     {
         const int maxDepth = 64; // JsonDocument.Parse with default options
-        ReadOnlySpan<byte> rest = body.AsSpan().TrimStart(" \t\r\n"u8);
-        if (rest.IsEmpty || rest[0] != (byte)'{')
-        {
-            return false;
-        }
-
         int depth = 0;
         bool inString = false;
-        bool escaped = false;
-        foreach (byte b in rest)
+        int i = 0;
+        while (i < body.Length)
         {
+            byte b = body[i];
             if (inString)
             {
-                if (escaped)
-                {
-                    escaped = false;
-                }
-                else if (b == (byte)'\\')
-                {
-                    escaped = true;
-                }
-                else if (b == (byte)'"')
+                if (b == (byte)'"')
                 {
                     inString = false;
                 }
-
-                continue;
-            }
-
-            switch (b)
-            {
-                case (byte)'"':
-                    inString = true;
-                    break;
-                case (byte)'{':
-                case (byte)'[':
-                    if (++depth > maxDepth)
+                else if (b == (byte)'\\' && i + 1 < body.Length && body[i + 1] == (byte)'u' && Utf16Unit(body, i + 2) is int first)
+                {
+                    i += 6;
+                    if (char.IsHighSurrogate((char)first))
                     {
-                        return true;
+                        bool paired = i + 1 < body.Length && body[i] == (byte)'\\' && body[i + 1] == (byte)'u'
+                            && Utf16Unit(body, i + 2) is int second && char.IsLowSurrogate((char)second);
+                        if (!paired)
+                        {
+                            return "holding an unpaired surrogate escape";
+                        }
+
+                        i += 6;
+                    }
+                    else if (char.IsLowSurrogate((char)first))
+                    {
+                        return "holding an unpaired surrogate escape";
                     }
 
-                    break;
-                case (byte)'}':
-                case (byte)']':
-                    depth = Math.Max(0, depth - 1);
-                    break;
+                    continue;
+                }
+                else if (b == (byte)'\\')
+                {
+                    i++;
+                }
             }
+            else if (b == (byte)'"')
+            {
+                inString = true;
+            }
+            else if (b is (byte)'{' or (byte)'[')
+            {
+                if (++depth > maxDepth)
+                {
+                    return "nested too deeply";
+                }
+            }
+            else if (b is (byte)'}' or (byte)']')
+            {
+                depth = Math.Max(0, depth - 1);
+            }
+
+            i++;
         }
 
-        return false;
+        return null;
     }
+
+    /// <summary>The UTF-16 code unit of the four hex digits at <paramref name="at"/>, or null.</summary>
+    private static int? Utf16Unit(ReadOnlySpan<byte> body, int at)
+        => at + 4 <= body.Length && ushort.TryParse(body.Slice(at, 4), NumberStyles.AllowHexSpecifier, CultureInfo.InvariantCulture, out ushort unit)
+            ? unit
+            : null;
 
     private static async Task<byte[]> ReadBoundedAsync(HttpContent content, string shown, CancellationToken cancellationToken)
     {
