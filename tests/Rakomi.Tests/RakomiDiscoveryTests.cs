@@ -825,4 +825,45 @@ public sealed class RakomiDiscoveryTests
         Assert.Contains("\"x\\u0001\\n\\u001B[31m", ex.Message, StringComparison.Ordinal);
         Assert.Equal(AsOnly, handler.Requests);
     }
+
+    [Theory]
+    [InlineData("token_endpoint", null)]
+    [InlineData("jwks_uri", "42")]
+    [InlineData("userinfo_endpoint", "\"http://evil.example.com/userinfo\"")]
+    [InlineData("response_types_supported", "\"code\"")]
+    public async Task The_issuer_is_checked_before_any_other_member(string member, string? json)
+    {
+        JsonObject metadata = AuthorizationServerMetadata("https://evil.example.com");
+        if (json is null)
+        {
+            metadata.Remove(member);
+        }
+        else
+        {
+            metadata[member] = JsonNode.Parse(json);
+        }
+
+        FakeHandler handler = Valid().Json(MetadataUrl, metadata.ToJsonString());
+
+        RakomiDiscoveryException ex = await Assert.ThrowsAsync<RakomiDiscoveryException>(() => Discover(handler));
+        Assert.Contains("\"https://evil.example.com\"", ex.Message, StringComparison.Ordinal);
+        Assert.DoesNotContain(member, ex.Message, StringComparison.Ordinal);
+        Assert.Equal(AsOnly, handler.Requests);
+    }
+
+    [Fact]
+    public async Task A_document_without_an_issuer_is_refused_for_the_issuer_first()
+    {
+        JsonObject metadata = AuthorizationServerMetadata();
+        metadata.Remove("issuer");
+        metadata.Remove("token_endpoint");
+        metadata["jwks_uri"] = 42;
+        FakeHandler handler = Valid().Json(MetadataUrl, metadata.ToJsonString());
+
+        RakomiDiscoveryException ex = await Assert.ThrowsAsync<RakomiDiscoveryException>(() => Discover(handler));
+        Assert.Contains("\"issuer\"", ex.Message, StringComparison.Ordinal);
+        Assert.DoesNotContain("token_endpoint", ex.Message, StringComparison.Ordinal);
+        Assert.DoesNotContain("jwks_uri", ex.Message, StringComparison.Ordinal);
+        Assert.Equal(AsOnly, handler.Requests);
+    }
 }
