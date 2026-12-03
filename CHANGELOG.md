@@ -1,5 +1,16 @@
 # Changelog
 
+## 0.2.1
+
+Security: discovery error messages and documents nested too deeply.
+
+- Breaking: a discovery document whose root is a JSON object nested deeper than the JSON reader allows (64 levels) now
+  stops discovery, like any other document that is a JSON object. It used to move on to the next discovery URL.
+- The names of document members in error messages are quoted, escaped and cut to 80 characters, like the issuer.
+- Tests: the document `issuer` is checked before any other member; `127.0.0.1.evil.com` and `[::ffff:127.0.0.1]` are
+  not loopback hosts, so plain HTTP is refused for them. Only `localhost`, `127.0.0.1` and `[::1]` are loopback; the
+  rest of 127.0.0.0/8 is deliberately not.
+
 ## 0.2.0
 
 Security: discovery refuses a redirect whatever `HttpClient` is passed, and checks every endpoint URL a document
