@@ -319,6 +319,25 @@ public sealed class RakomiDiscoveryTests
         Assert.DoesNotContain("transport connection", ex.ToString(), StringComparison.Ordinal);
     }
 
+    [Theory]
+    [MemberData(nameof(FailingHandlers))]
+    public async Task A_handler_failure_message_never_reaches_the_error_message(string kind)
+    {
+        const string Marker = "handler-marker.invalid";
+        FakeHandler handler = Valid().Route(JwksUrl, (_, _) => throw HandlerFailure(kind, "https://" + Marker + "/" + JwksUrl));
+
+        RakomiDiscoveryException ex = await Assert.ThrowsAsync<RakomiDiscoveryException>(() => Discover(handler));
+        string expected = kind == "http"
+            ? "The request to the jwks_uri failed (ConnectionError)."
+            : "The request to the jwks_uri failed.";
+        Assert.Equal(expected, ex.Message);
+        Assert.Null(ex.InnerException);
+        foreach (string part in new[] { Marker, "api.rakomi.com", "jwks.json", "https://" })
+        {
+            Assert.DoesNotContain(part, ex.ToString(), StringComparison.Ordinal);
+        }
+    }
+
     [Fact]
     public async Task A_failed_key_set_request_never_carries_the_jwks_uri_host()
     {
