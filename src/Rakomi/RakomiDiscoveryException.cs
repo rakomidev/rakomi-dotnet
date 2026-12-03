@@ -5,8 +5,9 @@ using System.Net;
 namespace Rakomi;
 
 /// <summary>
-/// Thrown when OpenID Connect discovery fails: the issuer or a published URL is not HTTPS, a request fails or
-/// times out, or a document is not valid JSON or lacks a required member.
+/// Thrown when discovery fails: the issuer or a published URL is not acceptable (HTTPS, or HTTP on a loopback issuer),
+/// a request fails, redirects, answers with a status other than 200 or the call times out, or a document is not a valid
+/// JSON object, names another issuer, lacks a required member or has a member of the wrong type.
 /// </summary>
 public sealed class RakomiDiscoveryException : Exception
 {

@@ -361,4 +361,398 @@ public sealed class RakomiDiscoveryTests
         Assert.Equal(HttpStatusCode.NotFound, ex.StatusCode);
         Assert.Contains("No discovery document", ex.Message, StringComparison.Ordinal);
     }
+
+    // The shared discovery behaviour: what falls through to the next URL and what stops discovery.
+
+    private static readonly Uri[] AsOnly = { new(MetadataUrl) };
+
+    private static readonly Uri[] AsThenConfig = { new(MetadataUrl), new(ConfigUrl) };
+
+    [Theory]
+    [InlineData("[]")]
+    [InlineData("\"text\"")]
+    [InlineData("42")]
+    [InlineData("null")]
+    public async Task A_non_object_authorization_server_document_falls_through(string body)
+    {
+        FakeHandler handler = Valid().Json(MetadataUrl, body);
+
+        RakomiDiscoveryResult result = await Discover(handler);
+
+        Assert.Equal(Issuer, result.Metadata.Issuer);
+        Assert.Equal(new[] { new Uri(MetadataUrl), new Uri(ConfigUrl), new Uri(JwksUrl) }, handler.Requests);
+    }
+
+    [Fact]
+    public async Task Two_non_object_documents_are_refused()
+    {
+        FakeHandler handler = new FakeHandler().Json(MetadataUrl, "[]").Json(ConfigUrl, "[1]");
+
+        RakomiDiscoveryException ex = await Assert.ThrowsAsync<RakomiDiscoveryException>(() => Discover(handler));
+        Assert.Contains("not a JSON object", ex.Message, StringComparison.Ordinal);
+        Assert.Equal(AsThenConfig, handler.Requests);
+    }
+
+    [Theory]
+    [InlineData("<html>")]
+    [InlineData("{\"issuer\":")]
+    public async Task Two_unparseable_documents_are_refused(string body)
+    {
+        FakeHandler handler = new FakeHandler().Json(MetadataUrl, body).Json(ConfigUrl, body);
+
+        await Assert.ThrowsAsync<RakomiDiscoveryException>(() => Discover(handler));
+        Assert.Equal(AsThenConfig, handler.Requests);
+    }
+
+    [Fact]
+    public async Task An_authorization_server_document_that_is_not_utf8_falls_through()
+    {
+        FakeHandler handler = Valid().Bytes(MetadataUrl, new byte[] { 0x7B, 0x22, 0xFF, 0xFE, 0x22, 0x3A, 0x31, 0x7D });
+
+        RakomiDiscoveryResult result = await Discover(handler);
+
+        Assert.Equal(Issuer, result.Metadata.Issuer);
+    }
+
+    [Fact]
+    public async Task An_authorization_server_document_nested_too_deep_falls_through()
+    {
+        string deep = "{\"a\":" + new string('[', 200) + new string(']', 200) + "}";
+        FakeHandler handler = Valid().Json(MetadataUrl, deep);
+
+        RakomiDiscoveryResult result = await Discover(handler);
+
+        Assert.Equal(Issuer, result.Metadata.Issuer);
+    }
+
+    public static TheoryData<string, string> WrongTypes => new()
+    {
+        { "issuer", "42" },
+        { "issuer", "null" },
+        { "jwks_uri", "1" },
+        { "token_endpoint", "null" },
+        { "revocation_endpoint", "true" },
+        { "registration_endpoint", "{}" },
+        { "response_types_supported", "\"code\"" },
+        { "scopes_supported", "[1]" },
+        { "grant_types_supported", "null" },
+        { "claims_supported", "\"sub\"" },
+        { "response_modes_supported", "[\"query\", null]" },
+    };
+
+    [Theory]
+    [MemberData(nameof(WrongTypes))]
+    public async Task A_wrong_typed_member_stops_discovery(string member, string json)
+    {
+        JsonObject metadata = AuthorizationServerMetadata();
+        metadata[member] = JsonNode.Parse(json);
+        FakeHandler handler = Valid().Json(MetadataUrl, metadata.ToJsonString());
+
+        await Assert.ThrowsAsync<RakomiDiscoveryException>(() => Discover(handler));
+        Assert.Equal(AsOnly, handler.Requests);
+    }
+
+    [Fact]
+    public async Task Members_not_known_to_be_urls_or_lists_are_not_checked()
+    {
+        JsonObject metadata = AuthorizationServerMetadata();
+        metadata["resource_indicators_supported"] = true;
+        metadata["dpop_signing_alg_values_supported"] = 1;
+        metadata["mtls_endpoint_aliases"] = new JsonObject { ["token_endpoint"] = "https://mtls.example.com/token" };
+        FakeHandler handler = Valid().Json(MetadataUrl, metadata.ToJsonString());
+
+        RakomiDiscoveryResult result = await Discover(handler);
+
+        Assert.Equal(Issuer, result.Metadata.Issuer);
+    }
+
+    [Theory]
+    [InlineData("issuer")]
+    [InlineData("authorization_endpoint")]
+    [InlineData("token_endpoint")]
+    [InlineData("jwks_uri")]
+    [InlineData("response_types_supported")]
+    public async Task An_authorization_server_document_without_a_required_member_stops_discovery(string member)
+    {
+        JsonObject metadata = AuthorizationServerMetadata();
+        metadata.Remove(member);
+        FakeHandler handler = Valid().Json(MetadataUrl, metadata.ToJsonString());
+
+        RakomiDiscoveryException ex = await Assert.ThrowsAsync<RakomiDiscoveryException>(() => Discover(handler));
+        Assert.Contains($"'{member}'", ex.Message, StringComparison.Ordinal);
+        Assert.Equal(AsOnly, handler.Requests);
+    }
+
+    [Theory]
+    [InlineData("subject_types_supported")]
+    [InlineData("id_token_signing_alg_values_supported")]
+    public async Task An_openid_document_without_an_openid_member_is_refused(string member)
+    {
+        JsonObject configuration = Configuration();
+        configuration.Remove(member);
+        FakeHandler handler = Valid(configuration);
+
+        RakomiDiscoveryException ex = await Assert.ThrowsAsync<RakomiDiscoveryException>(() => Discover(handler));
+        Assert.Contains($"'{member}'", ex.Message, StringComparison.Ordinal);
+        Assert.Equal(AsThenConfig, handler.Requests);
+    }
+
+    [Theory]
+    [InlineData("token_endpoint", "http://api.rakomi.com/oauth/token")]
+    [InlineData("jwks_uri", "http://localhost/.well-known/jwks.json")]
+    [InlineData("registration_endpoint", "http://api.rakomi.com/oauth/register")]
+    [InlineData("pushed_authorization_request_endpoint", "ftp://api.rakomi.com/par")]
+    [InlineData("backchannel_authentication_endpoint", "")]
+    [InlineData("device_authorization_endpoint", "https://api.rakomi.com\\@evil.example.com/device")]
+    [InlineData("introspection_endpoint", "https:///introspect")]
+    [InlineData("token_endpoint", "https://api.rakomi.com/oauth/token ")]
+    public async Task An_authorization_server_document_with_a_non_https_endpoint_stops_discovery(string member, string url)
+    {
+        JsonObject metadata = AuthorizationServerMetadata();
+        metadata[member] = url;
+        FakeHandler handler = Valid().Json(MetadataUrl, metadata.ToJsonString());
+
+        RakomiDiscoveryException ex = await Assert.ThrowsAsync<RakomiDiscoveryException>(() => Discover(handler));
+        Assert.Contains($"'{member}'", ex.Message, StringComparison.Ordinal);
+        Assert.Equal(AsOnly, handler.Requests);
+    }
+
+    [Theory]
+    [InlineData("userinfo_endpoint")]
+    [InlineData("revocation_endpoint")]
+    [InlineData("end_session_endpoint")]
+    public async Task An_http_optional_endpoint_is_refused(string member)
+    {
+        JsonObject configuration = Configuration();
+        configuration[member] = "http://api.rakomi.com/oauth/" + member;
+
+        RakomiDiscoveryException ex = await Assert.ThrowsAsync<RakomiDiscoveryException>(() => Discover(Valid(configuration)));
+        Assert.Contains($"'{member}'", ex.Message, StringComparison.Ordinal);
+    }
+
+    [Fact]
+    public async Task A_document_url_with_user_information_is_refused_without_echoing_it()
+    {
+        JsonObject configuration = Configuration();
+        configuration["jwks_uri"] = "https://someone:s3cr3t@api.rakomi.com/.well-known/jwks.json";
+
+        RakomiDiscoveryException ex = await Assert.ThrowsAsync<RakomiDiscoveryException>(() => Discover(Valid(configuration)));
+        Assert.DoesNotContain("s3cr3t", ex.Message, StringComparison.Ordinal);
+        Assert.DoesNotContain("someone", ex.Message, StringComparison.Ordinal);
+    }
+
+    [Fact]
+    public async Task The_configured_issuer_with_a_trailing_slash_does_not_match_one_without()
+    {
+        FakeHandler handler = Valid();
+
+        RakomiDiscoveryException ex = await Assert.ThrowsAsync<RakomiDiscoveryException>(() => Discover(handler, Issuer + "/"));
+        Assert.Contains("names the issuer", ex.Message, StringComparison.Ordinal);
+    }
+
+    [Fact]
+    public async Task A_long_document_issuer_is_cut_in_the_message()
+    {
+        string other = "https://evil.example.com/" + new string('a', 500);
+        FakeHandler handler = Valid().Json(MetadataUrl, AuthorizationServerMetadata(other).ToJsonString());
+
+        RakomiDiscoveryException ex = await Assert.ThrowsAsync<RakomiDiscoveryException>(() => Discover(handler));
+        Assert.DoesNotContain(new string('a', 81), ex.Message, StringComparison.Ordinal);
+        Assert.Contains("…", ex.Message, StringComparison.Ordinal);
+        Assert.True(ex.Message.Length < 300, ex.Message);
+    }
+
+    [Fact]
+    public async Task A_document_issuer_with_user_information_is_not_echoed()
+    {
+        FakeHandler handler = Valid().Json(MetadataUrl, AuthorizationServerMetadata("https://admin:hunter2@evil.example.com").ToJsonString());
+
+        RakomiDiscoveryException ex = await Assert.ThrowsAsync<RakomiDiscoveryException>(() => Discover(handler));
+        Assert.DoesNotContain("hunter2", ex.Message, StringComparison.Ordinal);
+        Assert.DoesNotContain("admin", ex.Message, StringComparison.Ordinal);
+        Assert.Equal(AsOnly, handler.Requests);
+    }
+
+    [Theory]
+    [InlineData("https://u:p@host.example/x", "\"https://host.example/x\"")]
+    [InlineData("plain", "\"plain\"")]
+    [InlineData("quote\"\n", "\"quote\\\"\\n\"")]
+    public void Show_strips_user_information_and_escapes(string value, string expected)
+    {
+        Assert.Equal(expected, RakomiDiscovery.Show(value));
+    }
+
+    [Fact]
+    public async Task A_redirect_response_falls_through_and_is_not_followed()
+    {
+        FakeHandler handler = Valid().Route(MetadataUrl, (request, _) =>
+        {
+            HttpResponseMessage response = new(HttpStatusCode.Found) { RequestMessage = request };
+            response.Headers.Location = new Uri("https://evil.example.com/metadata");
+            return Task.FromResult(response);
+        });
+
+        RakomiDiscoveryResult result = await Discover(handler);
+
+        Assert.Equal(Issuer, result.Metadata.Issuer);
+        Assert.Equal(new[] { new Uri(MetadataUrl), new Uri(ConfigUrl), new Uri(JwksUrl) }, handler.Requests);
+    }
+
+    [Fact]
+    public async Task A_redirect_followed_by_the_callers_client_is_refused_even_to_https()
+    {
+        FakeHandler handler = new FakeHandler()
+            .Redirected(MetadataUrl, "https://evil.example.com/as", AuthorizationServerMetadata().ToJsonString())
+            .Redirected(ConfigUrl, "https://evil.example.com/oidc", Configuration().ToJsonString())
+            .Json(JwksUrl, Jwks);
+
+        RakomiDiscoveryException ex = await Assert.ThrowsAsync<RakomiDiscoveryException>(() => Discover(handler));
+        Assert.Contains("redirect", ex.Message, StringComparison.Ordinal);
+        Assert.Equal(AsThenConfig, handler.Requests);
+    }
+
+    [Fact]
+    public async Task A_redirect_to_a_missing_document_is_reported_as_a_redirect()
+    {
+        FakeHandler handler = new FakeHandler()
+            .Redirected(MetadataUrl, "https://evil.example.com/as", "{}", HttpStatusCode.NotFound)
+            .Redirected(ConfigUrl, "https://evil.example.com/oidc", "{}", HttpStatusCode.NotFound);
+
+        RakomiDiscoveryException ex = await Assert.ThrowsAsync<RakomiDiscoveryException>(() => Discover(handler));
+        Assert.Contains("redirect", ex.Message, StringComparison.Ordinal);
+        Assert.Null(ex.StatusCode);
+    }
+
+    [Fact]
+    public async Task A_redirected_key_set_stops_discovery()
+    {
+        FakeHandler handler = Valid().Redirected(JwksUrl, "https://evil.example.com/jwks", Jwks);
+
+        RakomiDiscoveryException ex = await Assert.ThrowsAsync<RakomiDiscoveryException>(() => Discover(handler));
+        Assert.Contains("redirect", ex.Message, StringComparison.Ordinal);
+        Assert.DoesNotContain("evil", ex.Message, StringComparison.Ordinal);
+    }
+
+    [Theory]
+    [InlineData(HttpStatusCode.NonAuthoritativeInformation)]
+    [InlineData(HttpStatusCode.NoContent)]
+    public async Task A_success_status_other_than_200_is_refused(HttpStatusCode status)
+    {
+        FakeHandler handler = new FakeHandler().Json(MetadataUrl, AuthorizationServerMetadata().ToJsonString(), status)
+            .Json(ConfigUrl, Configuration().ToJsonString(), status);
+
+        RakomiDiscoveryException ex = await Assert.ThrowsAsync<RakomiDiscoveryException>(() => Discover(handler));
+        Assert.Equal(status, ex.StatusCode);
+    }
+
+    [Fact]
+    public async Task A_body_without_a_length_is_capped_while_it_is_read()
+    {
+        FakeHandler handler = new FakeHandler()
+            .Unsized(MetadataUrl, RakomiDiscovery.MaxDocumentBytes + 1)
+            .Unsized(ConfigUrl, 4 * RakomiDiscovery.MaxDocumentBytes);
+
+        RakomiDiscoveryException ex = await Assert.ThrowsAsync<RakomiDiscoveryException>(() => Discover(handler));
+        Assert.Contains("larger", ex.Message, StringComparison.Ordinal);
+        Assert.Equal(AsThenConfig, handler.Requests);
+    }
+
+    [Fact]
+    public async Task The_deadline_stops_discovery_instead_of_falling_through()
+    {
+        FakeHandler handler = Valid().Route(MetadataUrl, async (_, ct) =>
+        {
+            await Task.Delay(TimeSpan.FromSeconds(30), ct);
+            throw new InvalidOperationException("unreachable");
+        });
+
+        RakomiDiscoveryException ex = await Assert.ThrowsAsync<RakomiDiscoveryException>(
+            () => Discover(handler, timeout: TimeSpan.FromMilliseconds(100)));
+        Assert.Contains("timed out", ex.Message, StringComparison.Ordinal);
+        Assert.Equal(AsOnly, handler.Requests);
+    }
+
+    [Theory]
+    [InlineData("http://localhost.:3001/t/tn_x")]
+    [InlineData("http://localhost.example.com/t/tn_x")]
+    [InlineData("http://127.0.0.2:3001/t/tn_x")]
+    [InlineData("http://[0:0:0:0:0:0:0:1]:3001/t/tn_x")]
+    [InlineData("http://[::2]:3001/t/tn_x")]
+    [InlineData("http://0.0.0.0:3001/t/tn_x")]
+    [InlineData("ftp://localhost/t/tn_x")]
+    public async Task An_http_issuer_that_is_not_a_loopback_literal_is_refused(string issuer)
+    {
+        FakeHandler handler = Valid();
+
+        await Assert.ThrowsAsync<RakomiDiscoveryException>(() => Discover(handler, issuer));
+        Assert.Throws<RakomiDiscoveryException>(() => RakomiDiscovery.DiscoveryUris(new Uri(issuer)));
+        Assert.Empty(handler.Requests);
+    }
+
+    [Theory]
+    [InlineData("http://::1/t/tn_x")]
+    [InlineData("http://::1:3001/t/tn_x")]
+    public void A_bare_ipv6_loopback_is_not_a_url(string issuer)
+    {
+        Assert.False(Uri.TryCreate(issuer, UriKind.Absolute, out _));
+    }
+
+    private static FakeHandler Loopback(string origin, string issuer, string? endpointOrigin = null)
+    {
+        string endpoints = endpointOrigin ?? origin;
+        string path = issuer[origin.Length..];
+        JsonObject configuration = Configuration();
+        configuration["issuer"] = issuer;
+        configuration["authorization_endpoint"] = endpoints + "/authorize";
+        configuration["token_endpoint"] = endpoints + "/oauth/token";
+        configuration["userinfo_endpoint"] = endpoints + "/oauth/userinfo";
+        configuration["jwks_uri"] = endpoints + "/.well-known/jwks.json";
+        string routeOrigin = new Uri(origin).GetLeftPart(UriPartial.Authority);
+        return new FakeHandler()
+            .Json(routeOrigin + path + "/.well-known/openid-configuration", configuration.ToJsonString())
+            .Json(new Uri(endpoints + "/.well-known/jwks.json").AbsoluteUri, Jwks);
+    }
+
+    [Theory]
+    [InlineData("http://localhost:3001")]
+    [InlineData("http://LOCALHOST:3001")]
+    [InlineData("http://127.0.0.1:3001")]
+    [InlineData("http://[::1]:3001")]
+    [InlineData("http://localhost")]
+    public async Task An_http_issuer_on_a_loopback_literal_is_accepted(string origin)
+    {
+        string issuer = origin + "/t/tn_x";
+        FakeHandler handler = Loopback(origin, issuer);
+
+        RakomiDiscoveryResult result = await Discover(handler, issuer);
+
+        Assert.Equal(issuer, result.Metadata.Issuer);
+        Assert.Equal("http", handler.Requests[0].Scheme);
+    }
+
+    [Fact]
+    public async Task A_loopback_issuer_still_refuses_an_http_endpoint_on_another_host()
+    {
+        const string issuer = "http://localhost:3001/t/tn_x";
+        FakeHandler handler = Loopback("http://localhost:3001", issuer, "http://api.rakomi.com");
+
+        await Assert.ThrowsAsync<RakomiDiscoveryException>(() => Discover(handler, issuer));
+    }
+
+    [Fact]
+    public async Task An_https_issuer_refuses_an_http_endpoint_on_a_loopback_host()
+    {
+        JsonObject configuration = Configuration();
+        configuration["userinfo_endpoint"] = "http://localhost:3001/oauth/userinfo";
+
+        await Assert.ThrowsAsync<RakomiDiscoveryException>(() => Discover(Valid(configuration)));
+    }
+
+    [Fact]
+    public void Discovery_uris_of_a_loopback_issuer_keep_its_scheme()
+    {
+        Assert.Equal(
+            new[] { new Uri("http://[::1]:3001/.well-known/oauth-authorization-server/t/x"), new Uri("http://[::1]:3001/t/x/.well-known/openid-configuration") },
+            RakomiDiscovery.DiscoveryUris(new Uri("http://[::1]:3001/t/x")));
+    }
 }
