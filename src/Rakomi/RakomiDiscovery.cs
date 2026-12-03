@@ -146,6 +146,9 @@ public static class RakomiDiscovery
                 }
                 catch (RakomiDiscoveryException ex)
                 {
+                    // A deadline that passed while the transport answered normally (non-200, oversize, redirect) is
+                    // the timeout, never a fall-through to the next URL.
+                    timeoutSource.Token.ThrowIfCancellationRequested();
                     if (ex.StatusCode != HttpStatusCode.NotFound)
                     {
                         lastError = ex;
@@ -157,6 +160,7 @@ public static class RakomiDiscovery
                 JsonDocument? configuration = ParseObject(body, shown, out RakomiDiscoveryException? unreadable);
                 if (configuration is null)
                 {
+                    timeoutSource.Token.ThrowIfCancellationRequested();
                     lastError = unreadable;
                     continue;
                 }
@@ -174,9 +178,19 @@ public static class RakomiDiscovery
             }
 
             const string jwksShown = "the jwks_uri";
-            byte[] jwksBody = await GetBodyAsync(httpClient, metadata.JwksUri, jwksShown, loopbackIssuer, timeoutSource.Token).ConfigureAwait(false);
-            using JsonDocument jwks = ParseObject(jwksBody, jwksShown, out RakomiDiscoveryException? jwksUnreadable) ?? throw jwksUnreadable!;
-            RakomiJsonWebKeySet keys = ParseKeySet(jwks.RootElement);
+            RakomiJsonWebKeySet keys;
+            try
+            {
+                byte[] jwksBody = await GetBodyAsync(httpClient, metadata.JwksUri, jwksShown, loopbackIssuer, timeoutSource.Token).ConfigureAwait(false);
+                using JsonDocument jwks = ParseObject(jwksBody, jwksShown, out RakomiDiscoveryException? jwksUnreadable) ?? throw jwksUnreadable!;
+                keys = ParseKeySet(jwks.RootElement);
+            }
+            catch (RakomiDiscoveryException)
+            {
+                // A deadline that passed while the jwks_uri answered normally is the timeout, not the key set error.
+                timeoutSource.Token.ThrowIfCancellationRequested();
+                throw;
+            }
 
             return new RakomiDiscoveryResult(metadata, keys);
         }
@@ -184,6 +198,12 @@ public static class RakomiDiscovery
         {
             // No InnerException: an exception a handler threw on cancellation can name the jwks_uri host.
             throw new RakomiDiscoveryException($"Discovery of {Show(expectedIssuer)} timed out after {timeout.TotalSeconds:0.###} s.");
+        }
+        catch (OperationCanceledException)
+        {
+            // The caller's cancellation, as a new exception: the one a handler threw can carry the URL in its message
+            // or inner exception.
+            throw new OperationCanceledException(cancellationToken);
         }
     }
 

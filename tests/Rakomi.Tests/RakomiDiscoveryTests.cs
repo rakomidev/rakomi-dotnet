@@ -262,6 +262,36 @@ public sealed class RakomiDiscoveryTests
     }
 
     [Fact]
+    public async Task A_handler_cancellation_exception_after_caller_cancellation_is_not_passed_on()
+    {
+        using CancellationTokenSource cts = new();
+        FakeHandler handler = Valid().Route(JwksUrl, async (_, _) =>
+        {
+            await cts.CancelAsync();
+            throw new OperationCanceledException(
+                "aborted " + JwksUrl, new System.IO.IOException("reset by api.rakomi.com"), cts.Token);
+        });
+
+        OperationCanceledException ex = await Assert.ThrowsAnyAsync<OperationCanceledException>(
+            () => DiscoverWith(handler, Issuer, Timeout, cts.Token));
+        Assert.Null(ex.InnerException);
+        Assert.Equal(cts.Token, ex.CancellationToken);
+        Assert.DoesNotContain("api.rakomi.com", ex.ToString(), StringComparison.Ordinal);
+    }
+
+    [Fact]
+    public async Task A_handler_cancellation_exception_without_any_cancellation_carries_nothing_of_it()
+    {
+        FakeHandler handler = Valid().Route(JwksUrl, (_, _) => throw new OperationCanceledException(
+            "aborted " + JwksUrl, new System.IO.IOException("reset by api.rakomi.com")));
+
+        RakomiDiscoveryException ex = await Assert.ThrowsAsync<RakomiDiscoveryException>(() => Discover(handler));
+        Assert.Null(ex.InnerException);
+        Assert.DoesNotContain("jwks.json", ex.ToString(), StringComparison.Ordinal);
+        Assert.DoesNotContain("reset by", ex.ToString(), StringComparison.Ordinal);
+    }
+
+    [Fact]
     public async Task A_handler_failure_after_the_deadline_is_a_timeout()
     {
         FakeHandler handler = Valid().Route(JwksUrl, async (_, ct) =>
@@ -305,6 +335,112 @@ public sealed class RakomiDiscoveryTests
         Assert.Equal(new[] { new Uri(MetadataUrl) }, handler.Requests);
     }
 
+    public static TheoryData<string> NormalAnswersAfterTheDeadline() => new() { "404", "500", "oversize", "not-json", "redirect" };
+
+    [Theory]
+    [MemberData(nameof(NormalAnswersAfterTheDeadline))]
+    public async Task A_discovery_url_answering_normally_after_the_deadline_does_not_fall_through(string answer)
+    {
+        FakeHandler handler = Valid().Route(MetadataUrl, async (request, ct) =>
+        {
+            try
+            {
+                await Task.Delay(TimeSpan.FromSeconds(30), ct);
+            }
+            catch (OperationCanceledException)
+            {
+            }
+
+            return answer switch
+            {
+                "404" => new HttpResponseMessage(HttpStatusCode.NotFound) { RequestMessage = request },
+                "500" => new HttpResponseMessage(HttpStatusCode.InternalServerError) { RequestMessage = request },
+                "oversize" => new HttpResponseMessage(HttpStatusCode.OK)
+                {
+                    RequestMessage = request,
+                    Content = new ByteArrayContent(new byte[RakomiDiscovery.MaxDocumentBytes + 1]),
+                },
+                "not-json" => new HttpResponseMessage(HttpStatusCode.OK)
+                {
+                    RequestMessage = request,
+                    Content = new StringContent("not json"),
+                },
+                _ => new HttpResponseMessage(HttpStatusCode.OK)
+                {
+                    RequestMessage = new HttpRequestMessage(HttpMethod.Get, "https://elsewhere.example/x"),
+                    Content = new StringContent("{}"),
+                },
+            };
+        });
+
+        RakomiDiscoveryException ex = await Assert.ThrowsAsync<RakomiDiscoveryException>(
+            () => Discover(handler, timeout: TimeSpan.FromMilliseconds(100)));
+        Assert.Contains("timed out", ex.Message, StringComparison.Ordinal);
+        Assert.Null(ex.InnerException);
+        Assert.Equal(new[] { new Uri(MetadataUrl) }, handler.Requests);
+    }
+
+    public static TheoryData<string> JwksAnswersAfterTheDeadline() => new() { "404", "503", "oversize", "not-json", "empty-keys" };
+
+    [Theory]
+    [MemberData(nameof(JwksAnswersAfterTheDeadline))]
+    public async Task A_key_set_answering_normally_after_the_deadline_is_the_timeout(string answer)
+    {
+        FakeHandler handler = Valid().Route(JwksUrl, async (request, ct) =>
+        {
+            try
+            {
+                await Task.Delay(TimeSpan.FromSeconds(30), ct);
+            }
+            catch (OperationCanceledException)
+            {
+            }
+
+            return answer switch
+            {
+                "404" => new HttpResponseMessage(HttpStatusCode.NotFound) { RequestMessage = request },
+                "503" => new HttpResponseMessage(HttpStatusCode.ServiceUnavailable) { RequestMessage = request },
+                "oversize" => new HttpResponseMessage(HttpStatusCode.OK)
+                {
+                    RequestMessage = request,
+                    Content = new ByteArrayContent(new byte[RakomiDiscovery.MaxDocumentBytes + 1]),
+                },
+                "not-json" => new HttpResponseMessage(HttpStatusCode.OK) { RequestMessage = request, Content = new StringContent("not json") },
+                _ => new HttpResponseMessage(HttpStatusCode.OK) { RequestMessage = request, Content = new StringContent("""{"keys":[]}""") },
+            };
+        });
+
+        RakomiDiscoveryException ex = await Assert.ThrowsAsync<RakomiDiscoveryException>(
+            () => Discover(handler, timeout: TimeSpan.FromMilliseconds(100)));
+        Assert.Contains("timed out", ex.Message, StringComparison.Ordinal);
+        Assert.Null(ex.InnerException);
+    }
+
+    [Theory]
+    [InlineData(HttpStatusCode.NotFound)]
+    [InlineData(HttpStatusCode.ServiceUnavailable)]
+    public async Task The_last_discovery_url_answering_after_the_deadline_is_the_timeout(HttpStatusCode status)
+    {
+        FakeHandler handler = new FakeHandler().Route(ConfigUrl, async (request, ct) =>
+        {
+            try
+            {
+                await Task.Delay(TimeSpan.FromSeconds(30), ct);
+            }
+            catch (OperationCanceledException)
+            {
+            }
+
+            return new HttpResponseMessage(status) { RequestMessage = request };
+        });
+
+        RakomiDiscoveryException ex = await Assert.ThrowsAsync<RakomiDiscoveryException>(
+            () => Discover(handler, timeout: TimeSpan.FromMilliseconds(100)));
+        Assert.Contains("timed out", ex.Message, StringComparison.Ordinal);
+        Assert.Null(ex.InnerException);
+        Assert.Equal(new[] { new Uri(MetadataUrl), new Uri(ConfigUrl) }, handler.Requests);
+    }
+
     [Fact]
     public async Task A_body_read_failure_after_the_deadline_is_a_timeout()
     {
@@ -325,6 +461,60 @@ public sealed class RakomiDiscoveryTests
     {
 #pragma warning disable CA2201 // The test throws a runtime-reserved exception on purpose.
         FakeHandler handler = Valid().Route(JwksUrl, (_, _) => throw new OutOfMemoryException());
+#pragma warning restore CA2201
+
+        await Assert.ThrowsAsync<OutOfMemoryException>(() => Discover(handler));
+    }
+
+    [Fact]
+    public async Task An_oversize_key_set_with_a_length_is_refused_with_the_exact_message()
+    {
+        FakeHandler handler = Valid().Bytes(JwksUrl, new byte[RakomiDiscovery.MaxDocumentBytes + 1]);
+
+        RakomiDiscoveryException ex = await Assert.ThrowsAsync<RakomiDiscoveryException>(() => Discover(handler));
+        Assert.Equal("The document at the jwks_uri is larger than 1048576 bytes.", ex.Message);
+        Assert.Null(ex.InnerException);
+    }
+
+    [Fact]
+    public async Task An_oversize_key_set_without_a_length_is_refused_with_the_exact_message()
+    {
+        FakeHandler handler = Valid().Unsized(JwksUrl, RakomiDiscovery.MaxDocumentBytes + 1);
+
+        RakomiDiscoveryException ex = await Assert.ThrowsAsync<RakomiDiscoveryException>(() => Discover(handler));
+        Assert.Equal("The document at the jwks_uri is larger than 1048576 bytes.", ex.Message);
+        Assert.Null(ex.InnerException);
+        Assert.Equal(new[] { new Uri(MetadataUrl), new Uri(ConfigUrl), new Uri(JwksUrl) }, handler.Requests);
+    }
+
+    [Fact]
+    public async Task A_key_set_body_read_failure_has_the_exact_message_and_no_url()
+    {
+        FakeHandler handler = Valid().Route(JwksUrl, (request, _) => Task.FromResult(new HttpResponseMessage(HttpStatusCode.OK)
+        {
+            RequestMessage = request,
+            Content = new ThrowingContent(() => new HttpRequestException(
+                HttpRequestError.ResponseEnded, "The response ended prematurely at " + JwksUrl)),
+        }));
+
+        RakomiDiscoveryException ex = await Assert.ThrowsAsync<RakomiDiscoveryException>(() => Discover(handler));
+        Assert.Equal("The request to the jwks_uri failed (ResponseEnded).", ex.Message);
+        Assert.Null(ex.InnerException);
+        foreach (string part in new[] { "api.rakomi.com", "jwks.json", "prematurely" })
+        {
+            Assert.DoesNotContain(part, ex.ToString(), StringComparison.Ordinal);
+        }
+    }
+
+    [Fact]
+    public async Task Out_of_memory_while_a_body_is_read_is_not_caught()
+    {
+#pragma warning disable CA2201 // The test throws a runtime-reserved exception on purpose.
+        FakeHandler handler = Valid().Route(JwksUrl, (request, _) => Task.FromResult(new HttpResponseMessage(HttpStatusCode.OK)
+        {
+            RequestMessage = request,
+            Content = new ThrowingContent(() => new OutOfMemoryException()),
+        }));
 #pragma warning restore CA2201
 
         await Assert.ThrowsAsync<OutOfMemoryException>(() => Discover(handler));
