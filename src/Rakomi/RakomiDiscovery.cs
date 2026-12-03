@@ -23,8 +23,8 @@ namespace Rakomi;
 /// Discovery reads the issuer's metadata from the first of <see cref="DiscoveryUris"/> that yields a JSON object: its
 /// OAuth 2.0 Authorization Server Metadata (RFC 8414), then its OpenID Connect discovery document. A document that cannot
 /// be fetched or read (a failed request, a status other than 200, a redirect, more than 1 MiB, invalid JSON, or JSON
-/// that is not an object) moves on to the next URL. A document that is a JSON object (also one nested too deeply to be
-/// read) is checked, and any failed check stops discovery without trying the next URL: its <c>issuer</c> member must equal the issuer discovery was called
+/// that is not an object) moves on to the next URL. A document that is a JSON object (also one that starts as an object
+/// and nests more than 64 levels deep, even when it is malformed) is checked, and any failed check stops discovery without trying the next URL: its <c>issuer</c> member must equal the issuer discovery was called
 /// with, character for character; it must carry the required members; and its known members must have the right type,
 /// every endpoint URL being an absolute HTTPS URL without user information. Then discovery fetches the JSON Web Key Set
 /// at <c>jwks_uri</c>. Plain HTTP is accepted only for a loopback issuer (<c>localhost</c>, <c>127.0.0.1</c> or
@@ -467,8 +467,8 @@ public static class RakomiDiscovery
 
     /// <summary>
     /// Parses a fetched body whose root must be a JSON object. A body that cannot be read as one (not UTF-8, not JSON,
-    /// a root that is not an object) gives null and the reason in <paramref name="unreadable"/>. A root object the
-    /// parser refuses only because it is nested too deeply was received as an object, so it throws: discovery stops.
+    /// a root that is not an object) gives null and the reason in <paramref name="unreadable"/>. A body that starts
+    /// as an object and nests too deeply was received as an object, so it throws, malformed or not: discovery stops.
     /// </summary>
     private static JsonDocument? ParseObject(byte[] body, string shown, out RakomiDiscoveryException? unreadable)
     {
@@ -508,26 +508,64 @@ public static class RakomiDiscovery
     }
 
     /// <summary>
-    /// Whether <paramref name="body"/>, which <see cref="JsonDocument"/> refused, is valid JSON with an object root once
-    /// the nesting limit is lifted. The reader does not recurse, and no body is deeper than its length.
+    /// Whether <paramref name="body"/>, which <see cref="JsonDocument"/> refused, starts as a JSON object and opens more
+    /// arrays and objects inside one another than <see cref="JsonDocument.Parse(ReadOnlyMemory{byte}, JsonDocumentOptions)"/>
+    /// allows by default (64 levels), counting the brackets outside strings. The rest of the body need not be valid JSON: a document that
+    /// starts as an object was received as one, so it stops discovery even when it is also malformed.
     /// </summary>
     private static bool IsObjectNestedTooDeep(byte[] body)
     {
-        Utf8JsonReader reader = new(body, new JsonReaderOptions { MaxDepth = MaxDocumentBytes });
-        try
-        {
-            if (!reader.Read() || reader.TokenType != JsonTokenType.StartObject)
-            {
-                return false;
-            }
-
-            reader.Skip();
-            return !reader.Read();
-        }
-        catch (JsonException)
+        const int maxDepth = 64; // JsonDocument.Parse with default options
+        ReadOnlySpan<byte> rest = body.AsSpan().TrimStart(" \t\r\n"u8);
+        if (rest.IsEmpty || rest[0] != (byte)'{')
         {
             return false;
         }
+
+        int depth = 0;
+        bool inString = false;
+        bool escaped = false;
+        foreach (byte b in rest)
+        {
+            if (inString)
+            {
+                if (escaped)
+                {
+                    escaped = false;
+                }
+                else if (b == (byte)'\\')
+                {
+                    escaped = true;
+                }
+                else if (b == (byte)'"')
+                {
+                    inString = false;
+                }
+
+                continue;
+            }
+
+            switch (b)
+            {
+                case (byte)'"':
+                    inString = true;
+                    break;
+                case (byte)'{':
+                case (byte)'[':
+                    if (++depth > maxDepth)
+                    {
+                        return true;
+                    }
+
+                    break;
+                case (byte)'}':
+                case (byte)']':
+                    depth = Math.Max(0, depth - 1);
+                    break;
+            }
+        }
+
+        return false;
     }
 
     private static async Task<byte[]> ReadBoundedAsync(HttpContent content, string shown, CancellationToken cancellationToken)

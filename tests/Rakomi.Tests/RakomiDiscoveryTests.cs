@@ -452,15 +452,41 @@ public sealed class RakomiDiscoveryTests
         Assert.Equal(new[] { new Uri(MetadataUrl), new Uri(ConfigUrl), new Uri(JwksUrl) }, handler.Requests);
     }
 
-    [Fact]
-    public async Task An_authorization_server_object_that_is_deep_and_malformed_falls_through()
+    [Theory]
+    [InlineData("{\"a\":[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[]")]
+    [InlineData("{\"a\": ,[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[")]
+    public async Task An_authorization_server_object_that_is_deep_and_malformed_stops_discovery(string deep)
     {
-        string deep = "{\"a\":" + new string('[', 200) + new string(']', 199) + "}";
         FakeHandler handler = Valid().Json(MetadataUrl, deep);
+
+        RakomiDiscoveryException ex = await Assert.ThrowsAsync<RakomiDiscoveryException>(() => Discover(handler));
+        Assert.Contains("nested too deeply", ex.Message, StringComparison.Ordinal);
+        Assert.Equal(AsOnly, handler.Requests);
+    }
+
+    [Fact]
+    public async Task Brackets_inside_strings_do_not_count_as_depth()
+    {
+        JsonObject metadata = AuthorizationServerMetadata();
+        metadata["x"] = string.Concat(System.Linq.Enumerable.Repeat("[{", 200)) + "\\\"";
+        FakeHandler handler = Valid().Json(MetadataUrl, metadata.ToJsonString() + "]");
 
         RakomiDiscoveryResult result = await Discover(handler);
 
         Assert.Equal(Issuer, result.Metadata.Issuer);
+        Assert.Equal(new[] { new Uri(MetadataUrl), new Uri(ConfigUrl), new Uri(JwksUrl) }, handler.Requests);
+    }
+
+    [Fact]
+    public async Task An_authorization_server_object_at_the_depth_limit_is_read()
+    {
+        string deep = "{\"a\":" + new string('[', 63) + new string(']', 63) + "}";
+        FakeHandler handler = Valid().Json(MetadataUrl, deep);
+
+        RakomiDiscoveryException ex = await Assert.ThrowsAsync<RakomiDiscoveryException>(() => Discover(handler));
+        Assert.DoesNotContain("nested too deeply", ex.Message, StringComparison.Ordinal);
+        Assert.Contains("issuer", ex.Message, StringComparison.Ordinal);
+        Assert.Equal(AsOnly, handler.Requests);
     }
 
     [Theory]
