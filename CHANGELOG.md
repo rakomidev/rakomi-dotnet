@@ -1,5 +1,20 @@
 # Changelog
 
+## 0.2.4
+
+Security: a timeout or cancellation never carries or turns into the exception a handler threw.
+
+- The `RakomiDiscoveryException` for the discovery timeout no longer carries the `OperationCanceledException` as
+  `InnerException`; an exception a handler throws when it is aborted can name the `jwks_uri` host.
+- A request or body read that fails with an exception other than `OperationCanceledException` after the call was
+  cancelled or its timeout passed (a custom handler or stream that throws something else when aborted) now ends as the
+  caller's cancellation (`OperationCanceledException`) or as the timeout. Before, it was reported as a failed request,
+  and for a discovery URL it moved on to the next one.
+- Fatal exceptions (`OutOfMemoryException`, `AccessViolationException`) thrown by the client or its handler are no
+  longer turned into a `RakomiDiscoveryException`.
+- Tests: an exception from the caller's handler is never shown in the message (only the `HttpRequestError` of an
+  `HttpRequestException` is named), and a discovery URL that fails after the timeout does not move on to the next one.
+
 ## 0.2.3
 
 Security: discovery errors never carry the client's exception, and messages escape unassigned and private use characters.
