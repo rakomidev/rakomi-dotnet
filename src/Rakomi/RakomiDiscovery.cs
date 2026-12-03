@@ -393,7 +393,7 @@ public static class RakomiDiscovery
             Uri? finalUri = response.RequestMessage?.RequestUri;
             if (finalUri is not null && !string.Equals(finalUri.AbsoluteUri, uri.AbsoluteUri, StringComparison.Ordinal))
             {
-                throw new RakomiDiscoveryException($"The request to {shown} was redirected; redirects are refused.", response.StatusCode);
+                throw new RakomiDiscoveryException($"The request to {shown} was redirected; redirects are refused.");
             }
 
             if (response.StatusCode != HttpStatusCode.OK)

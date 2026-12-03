@@ -48,9 +48,9 @@ internal sealed class FakeHandler : HttpMessageHandler
     }
 
     /// <summary>Answers 200 as a client that followed a redirect to <paramref name="finalUrl"/> would.</summary>
-    public FakeHandler Redirected(string url, string finalUrl, string body)
+    public FakeHandler Redirected(string url, string finalUrl, string body, HttpStatusCode status = HttpStatusCode.OK)
     {
-        _routes[url] = (_, _) => Task.FromResult(new HttpResponseMessage(HttpStatusCode.OK)
+        _routes[url] = (_, _) => Task.FromResult(new HttpResponseMessage(status)
         {
             RequestMessage = new HttpRequestMessage(HttpMethod.Get, finalUrl),
             Content = new StringContent(body, Encoding.UTF8, "application/json"),

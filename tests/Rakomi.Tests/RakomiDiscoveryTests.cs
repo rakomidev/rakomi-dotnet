@@ -612,6 +612,18 @@ public sealed class RakomiDiscoveryTests
     }
 
     [Fact]
+    public async Task A_redirect_to_a_missing_document_is_reported_as_a_redirect()
+    {
+        FakeHandler handler = new FakeHandler()
+            .Redirected(MetadataUrl, "https://evil.example.com/as", "{}", HttpStatusCode.NotFound)
+            .Redirected(ConfigUrl, "https://evil.example.com/oidc", "{}", HttpStatusCode.NotFound);
+
+        RakomiDiscoveryException ex = await Assert.ThrowsAsync<RakomiDiscoveryException>(() => Discover(handler));
+        Assert.Contains("redirect", ex.Message, StringComparison.Ordinal);
+        Assert.Null(ex.StatusCode);
+    }
+
+    [Fact]
     public async Task A_redirected_key_set_stops_discovery()
     {
         FakeHandler handler = Valid().Redirected(JwksUrl, "https://evil.example.com/jwks", Jwks);
