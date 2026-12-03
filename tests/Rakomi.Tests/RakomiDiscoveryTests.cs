@@ -263,6 +263,19 @@ public sealed class RakomiDiscoveryTests
         Assert.IsType<HttpRequestException>(ex.InnerException);
     }
 
+    [Fact]
+    public async Task A_failed_key_set_request_never_carries_the_jwks_uri_host()
+    {
+        FakeHandler handler = Valid().Route(JwksUrl, (_, _) => throw new HttpRequestException(
+            HttpRequestError.NameResolutionError, "nodename nor servname provided (api.rakomi.com:443) " + JwksUrl));
+
+        RakomiDiscoveryException ex = await Assert.ThrowsAsync<RakomiDiscoveryException>(() => Discover(handler));
+        Assert.DoesNotContain("api.rakomi.com", ex.ToString(), StringComparison.Ordinal);
+        Assert.Contains("jwks_uri", ex.Message, StringComparison.Ordinal);
+        Assert.Contains(nameof(HttpRequestError.NameResolutionError), ex.Message, StringComparison.Ordinal);
+        Assert.Null(ex.InnerException);
+    }
+
     private static JsonObject AuthorizationServerMetadata(string issuer = Issuer)
     {
         JsonObject metadata = Configuration();

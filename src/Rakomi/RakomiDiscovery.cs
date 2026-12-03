@@ -142,7 +142,7 @@ public static class RakomiDiscovery
                 byte[] body;
                 try
                 {
-                    body = await GetBodyAsync(httpClient, uri, shown, loopbackIssuer, timeoutSource.Token).ConfigureAwait(false);
+                    body = await GetBodyAsync(httpClient, uri, shown, loopbackIssuer, fromDocument: false, timeoutSource.Token).ConfigureAwait(false);
                 }
                 catch (RakomiDiscoveryException ex)
                 {
@@ -174,7 +174,7 @@ public static class RakomiDiscovery
             }
 
             const string jwksShown = "the jwks_uri";
-            byte[] jwksBody = await GetBodyAsync(httpClient, metadata.JwksUri, jwksShown, loopbackIssuer, timeoutSource.Token).ConfigureAwait(false);
+            byte[] jwksBody = await GetBodyAsync(httpClient, metadata.JwksUri, jwksShown, loopbackIssuer, fromDocument: true, timeoutSource.Token).ConfigureAwait(false);
             using JsonDocument jwks = ParseObject(jwksBody, jwksShown, out RakomiDiscoveryException? jwksUnreadable) ?? throw jwksUnreadable!;
             RakomiJsonWebKeySet keys = ParseKeySet(jwks.RootElement);
 
@@ -412,7 +412,12 @@ public static class RakomiDiscovery
         }
     }
 
-    private static async Task<byte[]> GetBodyAsync(HttpClient httpClient, Uri uri, string shown, bool loopbackIssuer, CancellationToken cancellationToken)
+    /// <summary>
+    /// Fetches <paramref name="uri"/>. When the URL was read from a document (<paramref name="fromDocument"/>), a
+    /// failed request does not carry the client's exception, whose message can name the URL's host; the message names
+    /// the kind of failure instead.
+    /// </summary>
+    private static async Task<byte[]> GetBodyAsync(HttpClient httpClient, Uri uri, string shown, bool loopbackIssuer, bool fromDocument, CancellationToken cancellationToken)
     {
         if (!IsAcceptableUrl(uri.OriginalString, loopbackIssuer))
         {
@@ -426,6 +431,10 @@ public static class RakomiDiscovery
         try
         {
             response = await httpClient.SendAsync(request, HttpCompletionOption.ResponseHeadersRead, cancellationToken).ConfigureAwait(false);
+        }
+        catch (HttpRequestException ex) when (fromDocument)
+        {
+            throw new RakomiDiscoveryException($"The request to {shown} failed ({ex.HttpRequestError}).");
         }
         catch (HttpRequestException ex)
         {
