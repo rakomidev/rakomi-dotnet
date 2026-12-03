@@ -456,6 +456,22 @@ public sealed class RakomiDiscoveryTests
         Assert.Equal(AsOnly, handler.Requests);
     }
 
+    [Theory]
+    [InlineData("\u00A0")]
+    [InlineData("\u3000")]
+    [InlineData("\u2028")]
+    public async Task A_deep_object_after_non_json_whitespace_falls_through(string space)
+    {
+        // Only JSON whitespace (space, tab, CR, LF) may come before the "{" of a body that starts as an object.
+        string deep = space + "{\"a\":" + new string('[', 200) + new string(']', 200) + "}";
+        FakeHandler handler = Valid().Json(MetadataUrl, deep);
+
+        RakomiDiscoveryResult result = await Discover(handler);
+
+        Assert.Equal(Issuer, result.Metadata.Issuer);
+        Assert.Equal(new[] { new Uri(MetadataUrl), new Uri(ConfigUrl), new Uri(JwksUrl) }, handler.Requests);
+    }
+
     [Fact]
     public async Task An_authorization_server_array_nested_too_deep_falls_through()
     {
