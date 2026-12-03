@@ -419,7 +419,10 @@ public static class RakomiDiscovery
     /// <summary>
     /// Fetches <paramref name="uri"/>. A failed request or read never carries the exception the client or its handler
     /// threw, whose message can name the URL, its host or its authority; the message names the
-    /// <see cref="HttpRequestError"/> of an <see cref="HttpRequestException"/> instead. Cancellation passes through.
+    /// <see cref="HttpRequestError"/> of an <see cref="HttpRequestException"/> instead. Cancellation passes through, and
+    /// any failure once <paramref name="cancellationToken"/> is cancelled (a handler or stream that throws something
+    /// else when aborted) is cancellation too, so it ends as the caller's cancellation or the timeout. Fatal exceptions
+    /// are not caught.
     /// </summary>
     private static async Task<byte[]> GetBodyAsync(HttpClient httpClient, Uri uri, string shown, bool loopbackIssuer, CancellationToken cancellationToken)
     {
@@ -436,8 +439,9 @@ public static class RakomiDiscovery
         {
             response = await httpClient.SendAsync(request, HttpCompletionOption.ResponseHeadersRead, cancellationToken).ConfigureAwait(false);
         }
-        catch (Exception ex) when (ex is not OperationCanceledException)
+        catch (Exception ex) when (ex is not OperationCanceledException && !IsFatal(ex))
         {
+            cancellationToken.ThrowIfCancellationRequested();
             throw RequestFailed(shown, ex);
         }
 
@@ -465,12 +469,16 @@ public static class RakomiDiscovery
             {
                 return await ReadBoundedAsync(response.Content, shown, cancellationToken).ConfigureAwait(false);
             }
-            catch (Exception ex) when (ex is not OperationCanceledException and not RakomiDiscoveryException)
+            catch (Exception ex) when (ex is not OperationCanceledException and not RakomiDiscoveryException && !IsFatal(ex))
             {
+                cancellationToken.ThrowIfCancellationRequested();
                 throw RequestFailed(shown, ex);
             }
         }
     }
+
+    /// <summary>An exception no request failure may swallow: the process is out of memory or corrupted.</summary>
+    private static bool IsFatal(Exception ex) => ex is OutOfMemoryException or AccessViolationException;
 
     /// <summary>
     /// The error for a request that failed with <paramref name="cause"/>, which it does not carry: only the

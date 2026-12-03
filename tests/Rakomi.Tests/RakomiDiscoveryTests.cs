@@ -249,6 +249,88 @@ public sealed class RakomiDiscoveryTests
     }
 
     [Fact]
+    public async Task A_handler_failure_after_caller_cancellation_surfaces_as_cancellation()
+    {
+        using CancellationTokenSource cts = new();
+        FakeHandler handler = Valid().Route(JwksUrl, async (_, _) =>
+        {
+            await cts.CancelAsync();
+            throw new System.IO.IOException("aborted read from " + JwksUrl);
+        });
+
+        await Assert.ThrowsAnyAsync<OperationCanceledException>(() => DiscoverWith(handler, Issuer, Timeout, cts.Token));
+    }
+
+    [Fact]
+    public async Task A_handler_failure_after_the_deadline_is_a_timeout()
+    {
+        FakeHandler handler = Valid().Route(JwksUrl, async (_, ct) =>
+        {
+            try
+            {
+                await Task.Delay(TimeSpan.FromSeconds(30), ct);
+            }
+            catch (OperationCanceledException)
+            {
+            }
+
+            throw new System.IO.IOException("aborted read from " + JwksUrl);
+        });
+
+        RakomiDiscoveryException ex = await Assert.ThrowsAsync<RakomiDiscoveryException>(
+            () => Discover(handler, timeout: TimeSpan.FromMilliseconds(100)));
+        Assert.Contains("timed out", ex.Message, StringComparison.Ordinal);
+        Assert.Null(ex.InnerException);
+    }
+
+    [Fact]
+    public async Task A_discovery_url_failing_after_the_deadline_does_not_fall_through()
+    {
+        FakeHandler handler = Valid().Route(MetadataUrl, async (_, ct) =>
+        {
+            try
+            {
+                await Task.Delay(TimeSpan.FromSeconds(30), ct);
+            }
+            catch (OperationCanceledException)
+            {
+            }
+
+            throw new HttpRequestException(HttpRequestError.Unknown, "aborted " + MetadataUrl);
+        });
+
+        RakomiDiscoveryException ex = await Assert.ThrowsAsync<RakomiDiscoveryException>(
+            () => Discover(handler, timeout: TimeSpan.FromMilliseconds(100)));
+        Assert.Contains("timed out", ex.Message, StringComparison.Ordinal);
+        Assert.Equal(new[] { new Uri(MetadataUrl) }, handler.Requests);
+    }
+
+    [Fact]
+    public async Task A_body_read_failure_after_the_deadline_is_a_timeout()
+    {
+        FakeHandler handler = Valid().Route(JwksUrl, (request, _) => Task.FromResult(new HttpResponseMessage(HttpStatusCode.OK)
+        {
+            RequestMessage = request,
+            Content = new FailingAfterCancellationContent(JwksUrl),
+        }));
+
+        RakomiDiscoveryException ex = await Assert.ThrowsAsync<RakomiDiscoveryException>(
+            () => Discover(handler, timeout: TimeSpan.FromMilliseconds(100)));
+        Assert.Contains("timed out", ex.Message, StringComparison.Ordinal);
+        Assert.Null(ex.InnerException);
+    }
+
+    [Fact]
+    public async Task A_fatal_exception_from_the_handler_is_not_caught()
+    {
+#pragma warning disable CA2201 // The test throws a runtime-reserved exception on purpose.
+        FakeHandler handler = Valid().Route(JwksUrl, (_, _) => throw new OutOfMemoryException());
+#pragma warning restore CA2201
+
+        await Assert.ThrowsAsync<OutOfMemoryException>(() => Discover(handler));
+    }
+
+    [Fact]
     public async Task Refuses_a_non_positive_timeout()
     {
         await Assert.ThrowsAsync<ArgumentOutOfRangeException>(() => Discover(Valid(), timeout: TimeSpan.Zero));
