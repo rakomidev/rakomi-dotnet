@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: MIT
 using System;
 using System.Collections.Generic;
+using System.IO;
 using System.Net;
 using System.Net.Http;
 using System.Text;
@@ -25,6 +26,38 @@ internal sealed class FakeHandler : HttpMessageHandler
         return this;
     }
 
+    public FakeHandler Bytes(string url, byte[] body)
+    {
+        _routes[url] = (request, _) => Task.FromResult(new HttpResponseMessage(HttpStatusCode.OK)
+        {
+            RequestMessage = request,
+            Content = new ByteArrayContent(body),
+        });
+        return this;
+    }
+
+    /// <summary>Answers 200 with a body of <paramref name="size"/> bytes and no Content-Length (chunked).</summary>
+    public FakeHandler Unsized(string url, int size)
+    {
+        _routes[url] = (request, _) => Task.FromResult(new HttpResponseMessage(HttpStatusCode.OK)
+        {
+            RequestMessage = request,
+            Content = new UnsizedContent(size),
+        });
+        return this;
+    }
+
+    /// <summary>Answers 200 as a client that followed a redirect to <paramref name="finalUrl"/> would.</summary>
+    public FakeHandler Redirected(string url, string finalUrl, string body)
+    {
+        _routes[url] = (_, _) => Task.FromResult(new HttpResponseMessage(HttpStatusCode.OK)
+        {
+            RequestMessage = new HttpRequestMessage(HttpMethod.Get, finalUrl),
+            Content = new StringContent(body, Encoding.UTF8, "application/json"),
+        });
+        return this;
+    }
+
     public FakeHandler Route(string url, Func<HttpRequestMessage, CancellationToken, Task<HttpResponseMessage>> respond)
     {
         _routes[url] = respond;
@@ -37,5 +70,28 @@ internal sealed class FakeHandler : HttpMessageHandler
         return _routes.TryGetValue(request.RequestUri!.AbsoluteUri, out var respond)
             ? respond(request, cancellationToken)
             : Task.FromResult(new HttpResponseMessage(HttpStatusCode.NotFound) { RequestMessage = request });
+    }
+}
+
+internal sealed class UnsizedContent : HttpContent
+{
+    private readonly int _size;
+
+    public UnsizedContent(int size) => _size = size;
+
+    protected override async Task SerializeToStreamAsync(Stream stream, TransportContext? context)
+    {
+        byte[] chunk = new byte[8192];
+        Array.Fill(chunk, (byte)' ');
+        for (int written = 0; written < _size; written += chunk.Length)
+        {
+            await stream.WriteAsync(chunk.AsMemory(0, Math.Min(chunk.Length, _size - written)));
+        }
+    }
+
+    protected override bool TryComputeLength(out long length)
+    {
+        length = 0;
+        return false;
     }
 }
