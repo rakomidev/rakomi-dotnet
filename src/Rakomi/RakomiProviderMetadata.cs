@@ -8,7 +8,8 @@ namespace Rakomi;
 /// <summary>
 /// The metadata of an issuer, read from its OAuth 2.0 Authorization Server Metadata (RFC 8414, section 2) or,
 /// when that cannot be fetched, its <c>/.well-known/openid-configuration</c> document (OpenID Connect Discovery 1.0,
-/// section 3). Every URL in it has been checked to be an absolute HTTPS URL.
+/// section 3). Every endpoint URL in it has been checked to be an absolute HTTPS URL without user information (plain
+/// HTTP only on a loopback host, for a loopback issuer).
 /// </summary>
 public sealed class RakomiProviderMetadata
 {
