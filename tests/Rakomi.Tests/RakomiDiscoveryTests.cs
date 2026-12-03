@@ -259,8 +259,64 @@ public sealed class RakomiDiscoveryTests
     {
         FakeHandler handler = new FakeHandler().Route(ConfigUrl, (_, _) => throw new HttpRequestException("connection refused"));
 
+        await Assert.ThrowsAsync<RakomiDiscoveryException>(() => Discover(handler));
+    }
+
+    public static TheoryData<string> FailingHandlers() => new() { "http", "io", "custom" };
+
+    private static Exception HandlerFailure(string kind, string url) => kind switch
+    {
+        "http" => new HttpRequestException(HttpRequestError.ConnectionError, "Connection refused (secret.example:443) " + url),
+        "io" => new System.IO.IOException("Unable to read data from the transport connection to " + url),
+        _ => new UriFormatException("custom handler failure for " + url),
+    };
+
+    [Theory]
+    [MemberData(nameof(FailingHandlers))]
+    public async Task A_failed_discovery_request_never_carries_the_handler_exception(string kind)
+    {
+        FakeHandler handler = new FakeHandler()
+            .Route(MetadataUrl, (_, _) => throw HandlerFailure(kind, MetadataUrl))
+            .Route(ConfigUrl, (_, _) => throw HandlerFailure(kind, ConfigUrl));
+
         RakomiDiscoveryException ex = await Assert.ThrowsAsync<RakomiDiscoveryException>(() => Discover(handler));
-        Assert.IsType<HttpRequestException>(ex.InnerException);
+        Assert.Null(ex.InnerException);
+        Assert.DoesNotContain("secret.example", ex.ToString(), StringComparison.Ordinal);
+        Assert.DoesNotContain("custom handler failure", ex.ToString(), StringComparison.Ordinal);
+        Assert.DoesNotContain("transport connection", ex.ToString(), StringComparison.Ordinal);
+        Assert.Equal(new[] { new Uri(MetadataUrl), new Uri(ConfigUrl) }, handler.Requests);
+    }
+
+    [Theory]
+    [MemberData(nameof(FailingHandlers))]
+    public async Task A_failed_key_set_request_never_carries_the_handler_exception(string kind)
+    {
+        FakeHandler handler = Valid().Route(JwksUrl, (_, _) => throw HandlerFailure(kind, JwksUrl));
+
+        RakomiDiscoveryException ex = await Assert.ThrowsAsync<RakomiDiscoveryException>(() => Discover(handler));
+        Assert.Null(ex.InnerException);
+        Assert.DoesNotContain(JwksUrl, ex.ToString(), StringComparison.Ordinal);
+        Assert.DoesNotContain("secret.example", ex.ToString(), StringComparison.Ordinal);
+    }
+
+    [Fact]
+    public async Task A_body_read_failure_never_carries_the_exception()
+    {
+        FakeHandler handler = new FakeHandler()
+            .Route(MetadataUrl, (request, _) => Task.FromResult(new HttpResponseMessage(HttpStatusCode.OK)
+            {
+                RequestMessage = request,
+                Content = new FailingContent(MetadataUrl),
+            }))
+            .Route(ConfigUrl, (request, _) => Task.FromResult(new HttpResponseMessage(HttpStatusCode.OK)
+            {
+                RequestMessage = request,
+                Content = new FailingContent(ConfigUrl),
+            }));
+
+        RakomiDiscoveryException ex = await Assert.ThrowsAsync<RakomiDiscoveryException>(() => Discover(handler));
+        Assert.Null(ex.InnerException);
+        Assert.DoesNotContain("transport connection", ex.ToString(), StringComparison.Ordinal);
     }
 
     [Fact]
@@ -428,6 +484,22 @@ public sealed class RakomiDiscoveryTests
     }
 
     [Theory]
+    [InlineData("{\"a\":" + "[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[")]
+    [InlineData("{\"a\":\"\\ud800\"}")]
+    public async Task An_object_that_is_not_utf8_falls_through_before_the_scan(string body)
+    {
+        // The UTF-8 check runs before the scan: a body that is not UTF-8 is unreadable even when it starts as an
+        // object the scan would refuse (too deep, unpaired surrogate escape).
+        byte[] bytes = [.. System.Text.Encoding.UTF8.GetBytes(body), (byte)'"', 0xFF, (byte)'"'];
+        FakeHandler handler = Valid().Bytes(MetadataUrl, bytes);
+
+        RakomiDiscoveryResult result = await Discover(handler);
+
+        Assert.Equal(Issuer, result.Metadata.Issuer);
+        Assert.Equal(new[] { new Uri(MetadataUrl), new Uri(ConfigUrl), new Uri(JwksUrl) }, handler.Requests);
+    }
+
+    [Theory]
     [InlineData(65)]
     [InlineData(200)]
     [InlineData(100_000)]
@@ -437,6 +509,36 @@ public sealed class RakomiDiscoveryTests
         FakeHandler handler = Valid().Json(MetadataUrl, " \r\n\t" + deep);
 
         await Assert.ThrowsAsync<RakomiDiscoveryException>(() => Discover(handler));
+        Assert.Equal(AsOnly, handler.Requests);
+    }
+
+    [Theory]
+    [InlineData("\u00A0")]
+    [InlineData("\u3000")]
+    [InlineData("\u2028")]
+    public async Task A_deep_object_after_non_json_whitespace_falls_through(string space)
+    {
+        // Only JSON whitespace (space, tab, CR, LF) may come before the "{" of a body that starts as an object.
+        string deep = space + "{\"a\":" + new string('[', 200) + new string(']', 200) + "}";
+        FakeHandler handler = Valid().Json(MetadataUrl, deep);
+
+        RakomiDiscoveryResult result = await Discover(handler);
+
+        Assert.Equal(Issuer, result.Metadata.Issuer);
+        Assert.Equal(new[] { new Uri(MetadataUrl), new Uri(ConfigUrl), new Uri(JwksUrl) }, handler.Requests);
+    }
+
+    [Theory]
+    [InlineData('}')]
+    [InlineData(']')]
+    public async Task Closing_brackets_at_depth_zero_do_not_hide_the_depth_that_follows(char closing)
+    {
+        // The depth counter stops at 0, so 100 extra closing brackets do not buy 100 levels of nesting.
+        string body = "{" + new string(closing, 100) + new string('[', 65);
+        FakeHandler handler = Valid().Json(MetadataUrl, body);
+
+        RakomiDiscoveryException ex = await Assert.ThrowsAsync<RakomiDiscoveryException>(() => Discover(handler));
+        Assert.Contains("nested too deeply", ex.Message, StringComparison.Ordinal);
         Assert.Equal(AsOnly, handler.Requests);
     }
 
@@ -741,6 +843,9 @@ public sealed class RakomiDiscoveryTests
     [InlineData("\u2029", "\\u2029")]
     [InlineData("\u200E", "\\u200E")]
     [InlineData("\uFEFF", "\\uFEFF")]
+    [InlineData("\uE000", "\\uE000")]
+    [InlineData("\u0378", "\\u0378")]
+    [InlineData("\U000F0000", "\\uDB80\\uDC00")]
     public void Show_escapes_control_format_and_separator_characters(string character, string escaped)
     {
         string shown = RakomiDiscovery.Show("https://evil" + character + ".example.com");
@@ -764,6 +869,8 @@ public sealed class RakomiDiscoveryTests
     [InlineData("\u009B")]
     [InlineData("\u202E")]
     [InlineData("\u2028")]
+    [InlineData("\uE000")]
+    [InlineData("\u0378")]
     public async Task Messages_escape_unsafe_characters_from_the_document(string character)
     {
         FakeHandler mismatch = Valid().Json(MetadataUrl, AuthorizationServerMetadata("https://evil" + character + ".example.com").ToJsonString());

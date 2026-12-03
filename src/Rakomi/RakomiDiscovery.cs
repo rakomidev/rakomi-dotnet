@@ -142,7 +142,7 @@ public static class RakomiDiscovery
                 byte[] body;
                 try
                 {
-                    body = await GetBodyAsync(httpClient, uri, shown, loopbackIssuer, fromDocument: false, timeoutSource.Token).ConfigureAwait(false);
+                    body = await GetBodyAsync(httpClient, uri, shown, loopbackIssuer, timeoutSource.Token).ConfigureAwait(false);
                 }
                 catch (RakomiDiscoveryException ex)
                 {
@@ -174,7 +174,7 @@ public static class RakomiDiscovery
             }
 
             const string jwksShown = "the jwks_uri";
-            byte[] jwksBody = await GetBodyAsync(httpClient, metadata.JwksUri, jwksShown, loopbackIssuer, fromDocument: true, timeoutSource.Token).ConfigureAwait(false);
+            byte[] jwksBody = await GetBodyAsync(httpClient, metadata.JwksUri, jwksShown, loopbackIssuer, timeoutSource.Token).ConfigureAwait(false);
             using JsonDocument jwks = ParseObject(jwksBody, jwksShown, out RakomiDiscoveryException? jwksUnreadable) ?? throw jwksUnreadable!;
             RakomiJsonWebKeySet keys = ParseKeySet(jwks.RootElement);
 
@@ -368,8 +368,9 @@ public static class RakomiDiscovery
 
     /// <summary>
     /// Appends <paramref name="rune"/> as a JSON string would hold it, escaping a quote, a backslash and every
-    /// character of the Unicode categories Cc, Cf, Zl and Zp (DEL, C1 controls, NEL, bidirectional controls,
-    /// U+2028, U+2029). A lone surrogate never gets here: <see cref="string.EnumerateRunes"/> gives U+FFFD for it.
+    /// character of the Unicode categories Cc, Cf, Zl, Zp, Cn and Co (DEL, C1 controls, NEL, bidirectional controls,
+    /// U+2028, U+2029, code points unassigned in the runtime's Unicode tables, private use characters).
+    /// A lone surrogate never gets here: <see cref="string.EnumerateRunes"/> gives U+FFFD for it.
     /// </summary>
     private static void AppendEscaped(StringBuilder shown, Rune rune)
     {
@@ -398,6 +399,8 @@ public static class RakomiDiscovery
             case UnicodeCategory.Format:
             case UnicodeCategory.LineSeparator:
             case UnicodeCategory.ParagraphSeparator:
+            case UnicodeCategory.OtherNotAssigned:
+            case UnicodeCategory.PrivateUse:
                 Span<char> units = stackalloc char[2];
                 int length = rune.EncodeToUtf16(units);
                 for (int i = 0; i < length; i++)
@@ -413,11 +416,11 @@ public static class RakomiDiscovery
     }
 
     /// <summary>
-    /// Fetches <paramref name="uri"/>. When the URL was read from a document (<paramref name="fromDocument"/>), a
-    /// failed request does not carry the client's exception, whose message can name the URL's host; the message names
-    /// the kind of failure instead.
+    /// Fetches <paramref name="uri"/>. A failed request or read never carries the exception the client or its handler
+    /// threw, whose message can name the URL, its host or its authority; the message names the
+    /// <see cref="HttpRequestError"/> of an <see cref="HttpRequestException"/> instead. Cancellation passes through.
     /// </summary>
-    private static async Task<byte[]> GetBodyAsync(HttpClient httpClient, Uri uri, string shown, bool loopbackIssuer, bool fromDocument, CancellationToken cancellationToken)
+    private static async Task<byte[]> GetBodyAsync(HttpClient httpClient, Uri uri, string shown, bool loopbackIssuer, CancellationToken cancellationToken)
     {
         if (!IsAcceptableUrl(uri.OriginalString, loopbackIssuer))
         {
@@ -432,13 +435,9 @@ public static class RakomiDiscovery
         {
             response = await httpClient.SendAsync(request, HttpCompletionOption.ResponseHeadersRead, cancellationToken).ConfigureAwait(false);
         }
-        catch (HttpRequestException ex) when (fromDocument)
+        catch (Exception ex) when (ex is not OperationCanceledException)
         {
-            throw new RakomiDiscoveryException($"The request to {shown} failed ({ex.HttpRequestError}).");
-        }
-        catch (HttpRequestException ex)
-        {
-            throw new RakomiDiscoveryException($"The request to {shown} failed.", ex);
+            throw RequestFailed(shown, ex);
         }
 
         using (response)
@@ -461,9 +460,25 @@ public static class RakomiDiscovery
                 throw new RakomiDiscoveryException($"The document at {shown} is larger than {MaxDocumentBytes} bytes.");
             }
 
-            return await ReadBoundedAsync(response.Content, shown, cancellationToken).ConfigureAwait(false);
+            try
+            {
+                return await ReadBoundedAsync(response.Content, shown, cancellationToken).ConfigureAwait(false);
+            }
+            catch (Exception ex) when (ex is not OperationCanceledException and not RakomiDiscoveryException)
+            {
+                throw RequestFailed(shown, ex);
+            }
         }
     }
+
+    /// <summary>
+    /// The error for a request that failed with <paramref name="cause"/>, which it does not carry: only the
+    /// <see cref="HttpRequestError"/> of an <see cref="HttpRequestException"/> is named.
+    /// </summary>
+    private static RakomiDiscoveryException RequestFailed(string shown, Exception cause)
+        => new(cause is HttpRequestException http
+            ? $"The request to {shown} failed ({http.HttpRequestError})."
+            : $"The request to {shown} failed.");
 
     /// <summary>
     /// Parses a fetched body whose root must be a JSON object. A body that cannot be read as one (not UTF-8, not JSON,
