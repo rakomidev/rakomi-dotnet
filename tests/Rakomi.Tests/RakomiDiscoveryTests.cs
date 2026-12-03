@@ -262,6 +262,36 @@ public sealed class RakomiDiscoveryTests
     }
 
     [Fact]
+    public async Task A_handler_cancellation_exception_after_caller_cancellation_is_not_passed_on()
+    {
+        using CancellationTokenSource cts = new();
+        FakeHandler handler = Valid().Route(JwksUrl, async (_, _) =>
+        {
+            await cts.CancelAsync();
+            throw new OperationCanceledException(
+                "aborted " + JwksUrl, new System.IO.IOException("reset by api.rakomi.com"), cts.Token);
+        });
+
+        OperationCanceledException ex = await Assert.ThrowsAnyAsync<OperationCanceledException>(
+            () => DiscoverWith(handler, Issuer, Timeout, cts.Token));
+        Assert.Null(ex.InnerException);
+        Assert.Equal(cts.Token, ex.CancellationToken);
+        Assert.DoesNotContain("api.rakomi.com", ex.ToString(), StringComparison.Ordinal);
+    }
+
+    [Fact]
+    public async Task A_handler_cancellation_exception_without_any_cancellation_carries_nothing_of_it()
+    {
+        FakeHandler handler = Valid().Route(JwksUrl, (_, _) => throw new OperationCanceledException(
+            "aborted " + JwksUrl, new System.IO.IOException("reset by api.rakomi.com")));
+
+        RakomiDiscoveryException ex = await Assert.ThrowsAsync<RakomiDiscoveryException>(() => Discover(handler));
+        Assert.Null(ex.InnerException);
+        Assert.DoesNotContain("jwks.json", ex.ToString(), StringComparison.Ordinal);
+        Assert.DoesNotContain("reset by", ex.ToString(), StringComparison.Ordinal);
+    }
+
+    [Fact]
     public async Task A_handler_failure_after_the_deadline_is_a_timeout()
     {
         FakeHandler handler = Valid().Route(JwksUrl, async (_, ct) =>

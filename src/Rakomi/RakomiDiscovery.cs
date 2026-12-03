@@ -189,6 +189,12 @@ public static class RakomiDiscovery
             // No InnerException: an exception a handler threw on cancellation can name the jwks_uri host.
             throw new RakomiDiscoveryException($"Discovery of {Show(expectedIssuer)} timed out after {timeout.TotalSeconds:0.###} s.");
         }
+        catch (OperationCanceledException)
+        {
+            // The caller's cancellation, as a new exception: the one a handler threw can carry the URL in its message
+            // or inner exception.
+            throw new OperationCanceledException(cancellationToken);
+        }
     }
 
     /// <summary>
