@@ -95,3 +95,32 @@ internal sealed class UnsizedContent : HttpContent
         return false;
     }
 }
+
+/// <summary>Content whose stream fails while it is read, with the URL in the message.</summary>
+internal sealed class FailingContent : HttpContent
+{
+    private readonly string _url;
+
+    public FailingContent(string url) => _url = url;
+
+    protected override Task<Stream> CreateContentReadStreamAsync() => Task.FromResult<Stream>(new FailingStream(_url));
+
+    protected override Task SerializeToStreamAsync(Stream stream, TransportContext? context)
+        => throw new IOException("Unable to read data from the transport connection to " + _url);
+
+    protected override bool TryComputeLength(out long length)
+    {
+        length = 0;
+        return false;
+    }
+
+    private sealed class FailingStream : MemoryStream
+    {
+        private readonly string _url;
+
+        public FailingStream(string url) => _url = url;
+
+        public override ValueTask<int> ReadAsync(Memory<byte> buffer, CancellationToken cancellationToken = default)
+            => throw new IOException("Unable to read data from the transport connection to " + _url);
+    }
+}

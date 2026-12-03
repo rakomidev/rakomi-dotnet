@@ -1,5 +1,22 @@
 # Changelog
 
+## 0.2.3
+
+Security: discovery errors never carry the client's exception, and messages escape unassigned and private use characters.
+
+- A failed request or body read for a discovery URL no longer carries the `HttpRequestException` (or any other
+  exception the `HttpClient` or its handler threw) as `InnerException`; its message can name the URL, its host or its
+  authority. The message names the `HttpRequestError` of an `HttpRequestException` instead, as it already did for the
+  `jwks_uri`. An exception other than `HttpRequestException` thrown by the handler, or while the body is read, is now a
+  `RakomiDiscoveryException` too (a discovery URL that fails this way moves on to the next one); it used to escape
+  `DiscoverAsync` as it was. Cancellation and the timeout are unchanged.
+- Error messages also escape code points unassigned in the runtime's Unicode tables (category Cn, such as U+0378) and
+  private use characters (category Co, such as U+E000).
+- Tests now pin the order and edges of the pre-parse scan, shared by every Rakomi SDK: a body that is not valid UTF-8
+  moves on to the next discovery URL before it is scanned, also when it starts as a too deep object or holds an
+  unpaired surrogate escape; only JSON whitespace (space, tab, CR, LF) may precede the `{` of a body that starts as an
+  object; closing brackets at depth zero do not lower the depth count.
+
 ## 0.2.2
 
 Security: error messages never carry raw control characters or the key set host.
