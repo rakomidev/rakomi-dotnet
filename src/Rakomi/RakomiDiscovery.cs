@@ -2,12 +2,12 @@
 using System;
 using System.Buffers;
 using System.Collections.Generic;
+using System.Globalization;
 using System.IO;
 using System.Net;
 using System.Net.Http;
 using System.Net.Http.Headers;
 using System.Text;
-using System.Text.Encodings.Web;
 using System.Text.Unicode;
 using System.Text.Json;
 using System.Threading;
@@ -349,27 +349,67 @@ public static class RakomiDiscovery
             }
         }
 
-        StringBuilder shown = new();
+        StringBuilder shown = new("\"");
         int count = 0;
-        bool cut = false;
         foreach (Rune rune in value.EnumerateRunes())
         {
             if (count == MaxShownLength)
             {
-                cut = true;
+                shown.Append('…');
                 break;
             }
 
-            shown.Append(rune.ToString());
+            AppendEscaped(shown, rune);
             count++;
         }
 
-        if (cut)
+        return shown.Append('"').ToString();
+    }
+
+    /// <summary>
+    /// Appends <paramref name="rune"/> as a JSON string would hold it, escaping a quote, a backslash and every
+    /// character of the Unicode categories Cc, Cf, Zl and Zp (DEL, C1 controls, NEL, bidirectional controls,
+    /// U+2028, U+2029). A lone surrogate never gets here: <see cref="string.EnumerateRunes"/> gives U+FFFD for it.
+    /// </summary>
+    private static void AppendEscaped(StringBuilder shown, Rune rune)
+    {
+        switch (rune.Value)
         {
-            shown.Append('…');
+            case '"':
+                shown.Append("\\\"");
+                return;
+            case '\\':
+                shown.Append("\\\\");
+                return;
+            case '\n':
+                shown.Append("\\n");
+                return;
+            case '\r':
+                shown.Append("\\r");
+                return;
+            case '\t':
+                shown.Append("\\t");
+                return;
         }
 
-        return "\"" + JsonEncodedText.Encode(shown.ToString(), JavaScriptEncoder.UnsafeRelaxedJsonEscaping).Value + "\"";
+        switch (Rune.GetUnicodeCategory(rune))
+        {
+            case UnicodeCategory.Control:
+            case UnicodeCategory.Format:
+            case UnicodeCategory.LineSeparator:
+            case UnicodeCategory.ParagraphSeparator:
+                Span<char> units = stackalloc char[2];
+                int length = rune.EncodeToUtf16(units);
+                for (int i = 0; i < length; i++)
+                {
+                    shown.Append("\\u").Append(((int)units[i]).ToString("X4", CultureInfo.InvariantCulture));
+                }
+
+                return;
+            default:
+                shown.Append(rune.ToString());
+                return;
+        }
     }
 
     private static async Task<byte[]> GetBodyAsync(HttpClient httpClient, Uri uri, string shown, bool loopbackIssuer, CancellationToken cancellationToken)
@@ -437,12 +477,14 @@ public static class RakomiDiscovery
         }
         catch (JsonException ex)
         {
+            // The parser's message quotes the document, so only the position is kept.
             if (IsObjectNestedTooDeep(body))
             {
-                throw new RakomiDiscoveryException($"The document at {shown} is a JSON object nested too deeply.", ex);
+                throw new RakomiDiscoveryException($"The document at {shown} is a JSON object nested too deeply.");
             }
 
-            unreadable = new RakomiDiscoveryException($"The document at {shown} is not valid JSON.", ex);
+            unreadable = new RakomiDiscoveryException(
+                $"The document at {shown} is not valid JSON (line {ex.LineNumber + 1}, byte {ex.BytePositionInLine + 1}).");
             return null;
         }
 

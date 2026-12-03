@@ -634,6 +634,69 @@ public sealed class RakomiDiscoveryTests
         Assert.Equal(expected, RakomiDiscovery.Show(value));
     }
 
+    // DEL, NEL, a C1 control (CSI), RIGHT-TO-LEFT OVERRIDE and LINE SEPARATOR: Cc, Cf and Zl characters.
+    [Theory]
+    [InlineData("\u007F", "\\u007F")]
+    [InlineData("\u0085", "\\u0085")]
+    [InlineData("\u009B", "\\u009B")]
+    [InlineData("\u202E", "\\u202E")]
+    [InlineData("\u2028", "\\u2028")]
+    [InlineData("\u2029", "\\u2029")]
+    [InlineData("\u200E", "\\u200E")]
+    [InlineData("\uFEFF", "\\uFEFF")]
+    public void Show_escapes_control_format_and_separator_characters(string character, string escaped)
+    {
+        string shown = RakomiDiscovery.Show("https://evil" + character + ".example.com");
+
+        Assert.DoesNotContain(character, shown, StringComparison.Ordinal);
+        Assert.Contains(escaped, shown, StringComparison.OrdinalIgnoreCase);
+    }
+
+    [Fact]
+    public void Show_never_shows_a_lone_surrogate()
+    {
+        string shown = RakomiDiscovery.Show("a\uD800b\uDC00");
+
+        Assert.DoesNotContain('\uD800', shown);
+        Assert.DoesNotContain('\uDC00', shown);
+    }
+
+    [Theory]
+    [InlineData("\u007F")]
+    [InlineData("\u0085")]
+    [InlineData("\u009B")]
+    [InlineData("\u202E")]
+    [InlineData("\u2028")]
+    public async Task Messages_escape_unsafe_characters_from_the_document(string character)
+    {
+        FakeHandler mismatch = Valid().Json(MetadataUrl, AuthorizationServerMetadata("https://evil" + character + ".example.com").ToJsonString());
+        RakomiDiscoveryException ex = await Assert.ThrowsAsync<RakomiDiscoveryException>(() => Discover(mismatch));
+        Assert.DoesNotContain(character, ex.Message, StringComparison.Ordinal);
+        Assert.Contains("evil", ex.Message, StringComparison.Ordinal);
+
+        JsonObject metadata = AuthorizationServerMetadata();
+        metadata["a" + character + "_endpoint"] = 1;
+        FakeHandler wrongType = Valid().Json(MetadataUrl, metadata.ToJsonString());
+        ex = await Assert.ThrowsAsync<RakomiDiscoveryException>(() => Discover(wrongType));
+        Assert.DoesNotContain(character, ex.Message, StringComparison.Ordinal);
+        Assert.Contains("_endpoint", ex.Message, StringComparison.Ordinal);
+    }
+
+    [Theory]
+    [InlineData("\u007F")]
+    [InlineData("\u0085")]
+    [InlineData("\u009B")]
+    [InlineData("\u202E")]
+    [InlineData("\u2028")]
+    public async Task Invalid_json_errors_never_quote_the_document(string character)
+    {
+        FakeHandler handler = new FakeHandler().Json(MetadataUrl, character + "{").Json(ConfigUrl, character + "{");
+
+        RakomiDiscoveryException ex = await Assert.ThrowsAsync<RakomiDiscoveryException>(() => Discover(handler));
+        Assert.DoesNotContain(character, ex.ToString(), StringComparison.Ordinal);
+        Assert.Null(ex.InnerException);
+    }
+
     [Fact]
     public async Task A_redirect_response_falls_through_and_is_not_followed()
     {
