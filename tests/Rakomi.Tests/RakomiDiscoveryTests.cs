@@ -479,7 +479,7 @@ public sealed class RakomiDiscoveryTests
         FakeHandler handler = Valid().Json(MetadataUrl, metadata.ToJsonString());
 
         RakomiDiscoveryException ex = await Assert.ThrowsAsync<RakomiDiscoveryException>(() => Discover(handler));
-        Assert.Contains($"'{member}'", ex.Message, StringComparison.Ordinal);
+        Assert.Contains($"\"{member}\"", ex.Message, StringComparison.Ordinal);
         Assert.Equal(AsOnly, handler.Requests);
     }
 
@@ -493,7 +493,7 @@ public sealed class RakomiDiscoveryTests
         FakeHandler handler = Valid(configuration);
 
         RakomiDiscoveryException ex = await Assert.ThrowsAsync<RakomiDiscoveryException>(() => Discover(handler));
-        Assert.Contains($"'{member}'", ex.Message, StringComparison.Ordinal);
+        Assert.Contains($"\"{member}\"", ex.Message, StringComparison.Ordinal);
         Assert.Equal(AsThenConfig, handler.Requests);
     }
 
@@ -513,7 +513,7 @@ public sealed class RakomiDiscoveryTests
         FakeHandler handler = Valid().Json(MetadataUrl, metadata.ToJsonString());
 
         RakomiDiscoveryException ex = await Assert.ThrowsAsync<RakomiDiscoveryException>(() => Discover(handler));
-        Assert.Contains($"'{member}'", ex.Message, StringComparison.Ordinal);
+        Assert.Contains($"\"{member}\"", ex.Message, StringComparison.Ordinal);
         Assert.Equal(AsOnly, handler.Requests);
     }
 
@@ -527,7 +527,7 @@ public sealed class RakomiDiscoveryTests
         configuration[member] = "http://api.rakomi.com/oauth/" + member;
 
         RakomiDiscoveryException ex = await Assert.ThrowsAsync<RakomiDiscoveryException>(() => Discover(Valid(configuration)));
-        Assert.Contains($"'{member}'", ex.Message, StringComparison.Ordinal);
+        Assert.Contains($"\"{member}\"", ex.Message, StringComparison.Ordinal);
     }
 
     [Fact]
@@ -754,5 +754,23 @@ public sealed class RakomiDiscoveryTests
         Assert.Equal(
             new[] { new Uri("http://[::1]:3001/.well-known/oauth-authorization-server/t/x"), new Uri("http://[::1]:3001/t/x/.well-known/openid-configuration") },
             RakomiDiscovery.DiscoveryUris(new Uri("http://[::1]:3001/t/x")));
+    }
+
+    [Fact]
+    public async Task A_long_member_name_with_control_characters_is_escaped_and_cut_in_the_message()
+    {
+        string name = "x\u0001\n\u001b[31m" + new string('a', 500) + "_endpoint";
+        JsonObject metadata = AuthorizationServerMetadata();
+        metadata[name] = 42;
+        FakeHandler handler = Valid().Json(MetadataUrl, metadata.ToJsonString());
+
+        RakomiDiscoveryException ex = await Assert.ThrowsAsync<RakomiDiscoveryException>(() => Discover(handler));
+        Assert.DoesNotContain(new string('a', 81), ex.Message, StringComparison.Ordinal);
+        Assert.Contains("…", ex.Message, StringComparison.Ordinal);
+        Assert.DoesNotContain('\u0001', ex.Message);
+        Assert.DoesNotContain('\n', ex.Message);
+        Assert.DoesNotContain('\u001b', ex.Message);
+        Assert.Contains("\"x\\u0001\\n\\u001B[31m", ex.Message, StringComparison.Ordinal);
+        Assert.Equal(AsOnly, handler.Requests);
     }
 }

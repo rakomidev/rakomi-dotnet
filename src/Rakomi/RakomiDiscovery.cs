@@ -457,12 +457,12 @@ public static class RakomiDiscovery
         // The issuer first: a document of another issuer is refused before anything else is looked at.
         if (!root.TryGetProperty("issuer", out JsonElement issuerElement))
         {
-            throw new RakomiDiscoveryException("The required member 'issuer' is missing.");
+            throw new RakomiDiscoveryException($"The required member {Show("issuer")} is missing.");
         }
 
         if (issuerElement.ValueKind != JsonValueKind.String)
         {
-            throw new RakomiDiscoveryException("The member 'issuer' is not a string.");
+            throw new RakomiDiscoveryException($"The member {Show("issuer")} is not a string.");
         }
 
         string issuer = issuerElement.GetString()!;
@@ -478,13 +478,13 @@ public static class RakomiDiscovery
         {
             if (!root.TryGetProperty(name, out JsonElement value))
             {
-                throw new RakomiDiscoveryException($"The required member '{name}' is missing.");
+                throw new RakomiDiscoveryException($"The required member {Show(name)} is missing.");
             }
 
             if ((value.ValueKind == JsonValueKind.String && value.GetString()!.Length == 0)
                 || (value.ValueKind == JsonValueKind.Array && value.GetArrayLength() == 0))
             {
-                throw new RakomiDiscoveryException($"The required member '{name}' is empty.");
+                throw new RakomiDiscoveryException($"The required member {Show(name)} is empty.");
             }
         }
 
@@ -495,27 +495,27 @@ public static class RakomiDiscovery
             {
                 if (member.Value.ValueKind != JsonValueKind.String)
                 {
-                    throw new RakomiDiscoveryException($"The member '{name}' is not a string.");
+                    throw new RakomiDiscoveryException($"The member {Show(name)} is not a string.");
                 }
 
                 if (!IsAcceptableUrl(member.Value.GetString()!, loopbackIssuer))
                 {
                     throw new RakomiDiscoveryException(
-                        $"The member '{name}' is not an absolute HTTPS URL without user information.");
+                        $"The member {Show(name)} is not an absolute HTTPS URL without user information.");
                 }
             }
             else if (Array.IndexOf(StringArrayMembers, name) >= 0)
             {
                 if (member.Value.ValueKind != JsonValueKind.Array)
                 {
-                    throw new RakomiDiscoveryException($"The member '{name}' is not an array.");
+                    throw new RakomiDiscoveryException($"The member {Show(name)} is not an array.");
                 }
 
                 foreach (JsonElement item in member.Value.EnumerateArray())
                 {
                     if (item.ValueKind != JsonValueKind.String)
                     {
-                        throw new RakomiDiscoveryException($"The member '{name}' holds a value that is not a string.");
+                        throw new RakomiDiscoveryException($"The member {Show(name)} holds a value that is not a string.");
                     }
                 }
             }
