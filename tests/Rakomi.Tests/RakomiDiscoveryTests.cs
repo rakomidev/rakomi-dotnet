@@ -731,6 +731,10 @@ public sealed class RakomiDiscoveryTests
     [InlineData("http://[0:0:0:0:0:0:0:1]:3001/t/tn_x")]
     [InlineData("http://[::2]:3001/t/tn_x")]
     [InlineData("http://0.0.0.0:3001/t/tn_x")]
+    [InlineData("http://127.0.0.1.evil.com/t/tn_x")]
+    [InlineData("http://127.0.0.1.evil.com:3001/t/tn_x")]
+    [InlineData("http://[::ffff:127.0.0.1]/t/tn_x")]
+    [InlineData("http://[::ffff:127.0.0.1]:3001/t/tn_x")]
     [InlineData("ftp://localhost/t/tn_x")]
     public async Task An_http_issuer_that_is_not_a_loopback_literal_is_refused(string issuer)
     {
@@ -865,5 +869,19 @@ public sealed class RakomiDiscoveryTests
         Assert.DoesNotContain("token_endpoint", ex.Message, StringComparison.Ordinal);
         Assert.DoesNotContain("jwks_uri", ex.Message, StringComparison.Ordinal);
         Assert.Equal(AsOnly, handler.Requests);
+    }
+
+    [Theory]
+    [InlineData("http://127.0.0.1.evil.com")]
+    [InlineData("http://127.0.0.1.evil.com:3001")]
+    [InlineData("http://[::ffff:127.0.0.1]:3001")]
+    [InlineData("http://[::ffff:7f00:1]:3001")]
+    public async Task A_loopback_issuer_refuses_an_http_endpoint_on_a_loopback_lookalike(string endpointOrigin)
+    {
+        const string issuer = "http://127.0.0.1:3001/t/tn_x";
+        FakeHandler handler = Loopback("http://127.0.0.1:3001", issuer, endpointOrigin);
+
+        await Assert.ThrowsAsync<RakomiDiscoveryException>(() => Discover(handler, issuer));
+        Assert.DoesNotContain(handler.Requests, uri => uri.AbsoluteUri.StartsWith(endpointOrigin, StringComparison.OrdinalIgnoreCase));
     }
 }
