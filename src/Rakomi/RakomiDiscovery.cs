@@ -146,6 +146,9 @@ public static class RakomiDiscovery
                 }
                 catch (RakomiDiscoveryException ex)
                 {
+                    // A deadline that passed while the transport answered normally (non-200, oversize, redirect) is
+                    // the timeout, never a fall-through to the next URL.
+                    timeoutSource.Token.ThrowIfCancellationRequested();
                     if (ex.StatusCode != HttpStatusCode.NotFound)
                     {
                         lastError = ex;
@@ -157,6 +160,7 @@ public static class RakomiDiscovery
                 JsonDocument? configuration = ParseObject(body, shown, out RakomiDiscoveryException? unreadable);
                 if (configuration is null)
                 {
+                    timeoutSource.Token.ThrowIfCancellationRequested();
                     lastError = unreadable;
                     continue;
                 }

@@ -305,6 +305,51 @@ public sealed class RakomiDiscoveryTests
         Assert.Equal(new[] { new Uri(MetadataUrl) }, handler.Requests);
     }
 
+    public static TheoryData<string> NormalAnswersAfterTheDeadline() => new() { "404", "500", "oversize", "not-json", "redirect" };
+
+    [Theory]
+    [MemberData(nameof(NormalAnswersAfterTheDeadline))]
+    public async Task A_discovery_url_answering_normally_after_the_deadline_does_not_fall_through(string answer)
+    {
+        FakeHandler handler = Valid().Route(MetadataUrl, async (request, ct) =>
+        {
+            try
+            {
+                await Task.Delay(TimeSpan.FromSeconds(30), ct);
+            }
+            catch (OperationCanceledException)
+            {
+            }
+
+            return answer switch
+            {
+                "404" => new HttpResponseMessage(HttpStatusCode.NotFound) { RequestMessage = request },
+                "500" => new HttpResponseMessage(HttpStatusCode.InternalServerError) { RequestMessage = request },
+                "oversize" => new HttpResponseMessage(HttpStatusCode.OK)
+                {
+                    RequestMessage = request,
+                    Content = new ByteArrayContent(new byte[RakomiDiscovery.MaxDocumentBytes + 1]),
+                },
+                "not-json" => new HttpResponseMessage(HttpStatusCode.OK)
+                {
+                    RequestMessage = request,
+                    Content = new StringContent("not json"),
+                },
+                _ => new HttpResponseMessage(HttpStatusCode.OK)
+                {
+                    RequestMessage = new HttpRequestMessage(HttpMethod.Get, "https://elsewhere.example/x"),
+                    Content = new StringContent("{}"),
+                },
+            };
+        });
+
+        RakomiDiscoveryException ex = await Assert.ThrowsAsync<RakomiDiscoveryException>(
+            () => Discover(handler, timeout: TimeSpan.FromMilliseconds(100)));
+        Assert.Contains("timed out", ex.Message, StringComparison.Ordinal);
+        Assert.Null(ex.InnerException);
+        Assert.Equal(new[] { new Uri(MetadataUrl) }, handler.Requests);
+    }
+
     [Fact]
     public async Task A_body_read_failure_after_the_deadline_is_a_timeout()
     {
