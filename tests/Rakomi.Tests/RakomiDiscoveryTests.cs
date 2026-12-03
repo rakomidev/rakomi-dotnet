@@ -472,6 +472,20 @@ public sealed class RakomiDiscoveryTests
         Assert.Equal(new[] { new Uri(MetadataUrl), new Uri(ConfigUrl), new Uri(JwksUrl) }, handler.Requests);
     }
 
+    [Theory]
+    [InlineData('}')]
+    [InlineData(']')]
+    public async Task Closing_brackets_at_depth_zero_do_not_hide_the_depth_that_follows(char closing)
+    {
+        // The depth counter stops at 0, so 100 extra closing brackets do not buy 100 levels of nesting.
+        string body = "{" + new string(closing, 100) + new string('[', 65);
+        FakeHandler handler = Valid().Json(MetadataUrl, body);
+
+        RakomiDiscoveryException ex = await Assert.ThrowsAsync<RakomiDiscoveryException>(() => Discover(handler));
+        Assert.Contains("nested too deeply", ex.Message, StringComparison.Ordinal);
+        Assert.Equal(AsOnly, handler.Requests);
+    }
+
     [Fact]
     public async Task An_authorization_server_array_nested_too_deep_falls_through()
     {
