@@ -1,5 +1,23 @@
 # Changelog
 
+## 0.2.2
+
+Security: error messages never carry raw control characters or the key set host.
+
+- Issuers, URLs and member names in error messages escape every character of the Unicode categories Cc, Cf, Zl and Zp
+  (DEL, NEL, C1 controls, bidirectional controls such as U+202E, U+2028 and U+2029). Before, the bidirectional and
+  other format characters were shown as they were.
+- An error for a document that is not valid JSON no longer carries the parser's `JsonException`, whose message quotes
+  the document; it gives the line and byte position instead.
+- A failed request for the `jwks_uri` no longer carries the `HttpRequestException`, whose message can name the host
+  read from the document; the message names its `HttpRequestError` instead. Discovery URL failures keep it.
+- Breaking: a discovery document that starts as a JSON object and nests more than 64 levels deep stops discovery even
+  when it is also malformed, as in the Rust SDK. It used to move on to the next discovery URL. A deep array still
+  moves on.
+- A discovery document or key set that starts as a JSON object and holds a `\u` escape of an unpaired UTF-16
+  surrogate (such as `"\ud800"`) stops discovery with a `RakomiDiscoveryException`. Before, reading such a member
+  threw an `InvalidOperationException` out of `DiscoverAsync`. A body that is not valid UTF-8 still moves on.
+
 ## 0.2.1
 
 Security: discovery error messages and documents nested too deeply.

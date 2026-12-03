@@ -2,12 +2,12 @@
 using System;
 using System.Buffers;
 using System.Collections.Generic;
+using System.Globalization;
 using System.IO;
 using System.Net;
 using System.Net.Http;
 using System.Net.Http.Headers;
 using System.Text;
-using System.Text.Encodings.Web;
 using System.Text.Unicode;
 using System.Text.Json;
 using System.Threading;
@@ -23,8 +23,8 @@ namespace Rakomi;
 /// Discovery reads the issuer's metadata from the first of <see cref="DiscoveryUris"/> that yields a JSON object: its
 /// OAuth 2.0 Authorization Server Metadata (RFC 8414), then its OpenID Connect discovery document. A document that cannot
 /// be fetched or read (a failed request, a status other than 200, a redirect, more than 1 MiB, invalid JSON, or JSON
-/// that is not an object) moves on to the next URL. A document that is a JSON object (also one nested too deeply to be
-/// read) is checked, and any failed check stops discovery without trying the next URL: its <c>issuer</c> member must equal the issuer discovery was called
+/// that is not an object) moves on to the next URL. A document that is a JSON object (also one that starts as an object
+/// and nests more than 64 levels deep or holds an unpaired surrogate escape, even when it is malformed) is checked, and any failed check stops discovery without trying the next URL: its <c>issuer</c> member must equal the issuer discovery was called
 /// with, character for character; it must carry the required members; and its known members must have the right type,
 /// every endpoint URL being an absolute HTTPS URL without user information. Then discovery fetches the JSON Web Key Set
 /// at <c>jwks_uri</c>. Plain HTTP is accepted only for a loopback issuer (<c>localhost</c>, <c>127.0.0.1</c> or
@@ -142,7 +142,7 @@ public static class RakomiDiscovery
                 byte[] body;
                 try
                 {
-                    body = await GetBodyAsync(httpClient, uri, shown, loopbackIssuer, timeoutSource.Token).ConfigureAwait(false);
+                    body = await GetBodyAsync(httpClient, uri, shown, loopbackIssuer, fromDocument: false, timeoutSource.Token).ConfigureAwait(false);
                 }
                 catch (RakomiDiscoveryException ex)
                 {
@@ -174,7 +174,7 @@ public static class RakomiDiscovery
             }
 
             const string jwksShown = "the jwks_uri";
-            byte[] jwksBody = await GetBodyAsync(httpClient, metadata.JwksUri, jwksShown, loopbackIssuer, timeoutSource.Token).ConfigureAwait(false);
+            byte[] jwksBody = await GetBodyAsync(httpClient, metadata.JwksUri, jwksShown, loopbackIssuer, fromDocument: true, timeoutSource.Token).ConfigureAwait(false);
             using JsonDocument jwks = ParseObject(jwksBody, jwksShown, out RakomiDiscoveryException? jwksUnreadable) ?? throw jwksUnreadable!;
             RakomiJsonWebKeySet keys = ParseKeySet(jwks.RootElement);
 
@@ -349,30 +349,75 @@ public static class RakomiDiscovery
             }
         }
 
-        StringBuilder shown = new();
+        StringBuilder shown = new("\"");
         int count = 0;
-        bool cut = false;
         foreach (Rune rune in value.EnumerateRunes())
         {
             if (count == MaxShownLength)
             {
-                cut = true;
+                shown.Append('…');
                 break;
             }
 
-            shown.Append(rune.ToString());
+            AppendEscaped(shown, rune);
             count++;
         }
 
-        if (cut)
-        {
-            shown.Append('…');
-        }
-
-        return "\"" + JsonEncodedText.Encode(shown.ToString(), JavaScriptEncoder.UnsafeRelaxedJsonEscaping).Value + "\"";
+        return shown.Append('"').ToString();
     }
 
-    private static async Task<byte[]> GetBodyAsync(HttpClient httpClient, Uri uri, string shown, bool loopbackIssuer, CancellationToken cancellationToken)
+    /// <summary>
+    /// Appends <paramref name="rune"/> as a JSON string would hold it, escaping a quote, a backslash and every
+    /// character of the Unicode categories Cc, Cf, Zl and Zp (DEL, C1 controls, NEL, bidirectional controls,
+    /// U+2028, U+2029). A lone surrogate never gets here: <see cref="string.EnumerateRunes"/> gives U+FFFD for it.
+    /// </summary>
+    private static void AppendEscaped(StringBuilder shown, Rune rune)
+    {
+        switch (rune.Value)
+        {
+            case '"':
+                shown.Append("\\\"");
+                return;
+            case '\\':
+                shown.Append("\\\\");
+                return;
+            case '\n':
+                shown.Append("\\n");
+                return;
+            case '\r':
+                shown.Append("\\r");
+                return;
+            case '\t':
+                shown.Append("\\t");
+                return;
+        }
+
+        switch (Rune.GetUnicodeCategory(rune))
+        {
+            case UnicodeCategory.Control:
+            case UnicodeCategory.Format:
+            case UnicodeCategory.LineSeparator:
+            case UnicodeCategory.ParagraphSeparator:
+                Span<char> units = stackalloc char[2];
+                int length = rune.EncodeToUtf16(units);
+                for (int i = 0; i < length; i++)
+                {
+                    shown.Append("\\u").Append(((int)units[i]).ToString("X4", CultureInfo.InvariantCulture));
+                }
+
+                return;
+            default:
+                shown.Append(rune.ToString());
+                return;
+        }
+    }
+
+    /// <summary>
+    /// Fetches <paramref name="uri"/>. When the URL was read from a document (<paramref name="fromDocument"/>), a
+    /// failed request does not carry the client's exception, whose message can name the URL's host; the message names
+    /// the kind of failure instead.
+    /// </summary>
+    private static async Task<byte[]> GetBodyAsync(HttpClient httpClient, Uri uri, string shown, bool loopbackIssuer, bool fromDocument, CancellationToken cancellationToken)
     {
         if (!IsAcceptableUrl(uri.OriginalString, loopbackIssuer))
         {
@@ -386,6 +431,10 @@ public static class RakomiDiscovery
         try
         {
             response = await httpClient.SendAsync(request, HttpCompletionOption.ResponseHeadersRead, cancellationToken).ConfigureAwait(false);
+        }
+        catch (HttpRequestException ex) when (fromDocument)
+        {
+            throw new RakomiDiscoveryException($"The request to {shown} failed ({ex.HttpRequestError}).");
         }
         catch (HttpRequestException ex)
         {
@@ -418,8 +467,9 @@ public static class RakomiDiscovery
 
     /// <summary>
     /// Parses a fetched body whose root must be a JSON object. A body that cannot be read as one (not UTF-8, not JSON,
-    /// a root that is not an object) gives null and the reason in <paramref name="unreadable"/>. A root object the
-    /// parser refuses only because it is nested too deeply was received as an object, so it throws: discovery stops.
+    /// a root that is not an object) gives null and the reason in <paramref name="unreadable"/>. A body that starts
+    /// as an object and that <see cref="Refusal"/> refuses was received as an object, so it throws, malformed or not:
+    /// discovery stops.
     /// </summary>
     private static JsonDocument? ParseObject(byte[] body, string shown, out RakomiDiscoveryException? unreadable)
     {
@@ -430,6 +480,21 @@ public static class RakomiDiscovery
             return null;
         }
 
+        ReadOnlySpan<byte> text = body.AsSpan().TrimStart(" \t\r\n"u8);
+        bool startsAsObject = !text.IsEmpty && text[0] == (byte)'{';
+        string? refusal = Refusal(text);
+        if (refusal is not null)
+        {
+            // A body that starts as an object was received as one: it stops discovery, malformed or not.
+            if (startsAsObject)
+            {
+                throw new RakomiDiscoveryException($"The document at {shown} is a JSON object {refusal}.");
+            }
+
+            unreadable = new RakomiDiscoveryException($"The document at {shown} is not valid JSON.");
+            return null;
+        }
+
         JsonDocument document;
         try
         {
@@ -437,12 +502,9 @@ public static class RakomiDiscovery
         }
         catch (JsonException ex)
         {
-            if (IsObjectNestedTooDeep(body))
-            {
-                throw new RakomiDiscoveryException($"The document at {shown} is a JSON object nested too deeply.", ex);
-            }
-
-            unreadable = new RakomiDiscoveryException($"The document at {shown} is not valid JSON.", ex);
+            // The parser's message quotes the document, so only the position is kept.
+            unreadable = new RakomiDiscoveryException(
+                $"The document at {shown} is not valid JSON (line {ex.LineNumber + 1}, byte {ex.BytePositionInLine + 1}).");
             return null;
         }
 
@@ -457,27 +519,80 @@ public static class RakomiDiscovery
     }
 
     /// <summary>
-    /// Whether <paramref name="body"/>, which <see cref="JsonDocument"/> refused, is valid JSON with an object root once
-    /// the nesting limit is lifted. The reader does not recurse, and no body is deeper than its length.
+    /// Scans a body before parsing, so the answer does not depend on how far it is valid JSON. Gives why the parser
+    /// would refuse it although it may start as an object, or null: it opens more arrays and objects inside one another
+    /// than <see cref="JsonDocument.Parse(ReadOnlyMemory{byte}, JsonDocumentOptions)"/> allows by default (64 levels),
+    /// counting the brackets outside strings; or a string holds a <c>\u</c> escape of a UTF-16 surrogate that is not
+    /// half of a pair, which the parser accepts but no member name or string value can be read from.
     /// </summary>
-    private static bool IsObjectNestedTooDeep(byte[] body)
+    private static string? Refusal(ReadOnlySpan<byte> body)
     {
-        Utf8JsonReader reader = new(body, new JsonReaderOptions { MaxDepth = MaxDocumentBytes });
-        try
+        const int maxDepth = 64; // JsonDocument.Parse with default options
+        int depth = 0;
+        bool inString = false;
+        int i = 0;
+        while (i < body.Length)
         {
-            if (!reader.Read() || reader.TokenType != JsonTokenType.StartObject)
+            byte b = body[i];
+            if (inString)
             {
-                return false;
+                if (b == (byte)'"')
+                {
+                    inString = false;
+                }
+                else if (b == (byte)'\\' && i + 1 < body.Length && body[i + 1] == (byte)'u' && Utf16Unit(body, i + 2) is int first)
+                {
+                    i += 6;
+                    if (char.IsHighSurrogate((char)first))
+                    {
+                        bool paired = i + 1 < body.Length && body[i] == (byte)'\\' && body[i + 1] == (byte)'u'
+                            && Utf16Unit(body, i + 2) is int second && char.IsLowSurrogate((char)second);
+                        if (!paired)
+                        {
+                            return "holding an unpaired surrogate escape";
+                        }
+
+                        i += 6;
+                    }
+                    else if (char.IsLowSurrogate((char)first))
+                    {
+                        return "holding an unpaired surrogate escape";
+                    }
+
+                    continue;
+                }
+                else if (b == (byte)'\\')
+                {
+                    i++;
+                }
+            }
+            else if (b == (byte)'"')
+            {
+                inString = true;
+            }
+            else if (b is (byte)'{' or (byte)'[')
+            {
+                if (++depth > maxDepth)
+                {
+                    return "nested too deeply";
+                }
+            }
+            else if (b is (byte)'}' or (byte)']')
+            {
+                depth = Math.Max(0, depth - 1);
             }
 
-            reader.Skip();
-            return !reader.Read();
+            i++;
         }
-        catch (JsonException)
-        {
-            return false;
-        }
+
+        return null;
     }
+
+    /// <summary>The UTF-16 code unit of the four hex digits at <paramref name="at"/>, or null.</summary>
+    private static int? Utf16Unit(ReadOnlySpan<byte> body, int at)
+        => at + 4 <= body.Length && ushort.TryParse(body.Slice(at, 4), NumberStyles.AllowHexSpecifier, CultureInfo.InvariantCulture, out ushort unit)
+            ? unit
+            : null;
 
     private static async Task<byte[]> ReadBoundedAsync(HttpContent content, string shown, CancellationToken cancellationToken)
     {

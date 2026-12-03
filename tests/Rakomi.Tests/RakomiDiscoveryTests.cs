@@ -263,6 +263,19 @@ public sealed class RakomiDiscoveryTests
         Assert.IsType<HttpRequestException>(ex.InnerException);
     }
 
+    [Fact]
+    public async Task A_failed_key_set_request_never_carries_the_jwks_uri_host()
+    {
+        FakeHandler handler = Valid().Route(JwksUrl, (_, _) => throw new HttpRequestException(
+            HttpRequestError.NameResolutionError, "nodename nor servname provided (api.rakomi.com:443) " + JwksUrl));
+
+        RakomiDiscoveryException ex = await Assert.ThrowsAsync<RakomiDiscoveryException>(() => Discover(handler));
+        Assert.DoesNotContain("api.rakomi.com", ex.ToString(), StringComparison.Ordinal);
+        Assert.Contains("jwks_uri", ex.Message, StringComparison.Ordinal);
+        Assert.Contains(nameof(HttpRequestError.NameResolutionError), ex.Message, StringComparison.Ordinal);
+        Assert.Null(ex.InnerException);
+    }
+
     private static JsonObject AuthorizationServerMetadata(string issuer = Issuer)
     {
         JsonObject metadata = Configuration();
@@ -439,15 +452,99 @@ public sealed class RakomiDiscoveryTests
         Assert.Equal(new[] { new Uri(MetadataUrl), new Uri(ConfigUrl), new Uri(JwksUrl) }, handler.Requests);
     }
 
-    [Fact]
-    public async Task An_authorization_server_object_that_is_deep_and_malformed_falls_through()
+    [Theory]
+    [InlineData("{\"a\":[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[]")]
+    [InlineData("{\"a\": ,[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[")]
+    public async Task An_authorization_server_object_that_is_deep_and_malformed_stops_discovery(string deep)
     {
-        string deep = "{\"a\":" + new string('[', 200) + new string(']', 199) + "}";
         FakeHandler handler = Valid().Json(MetadataUrl, deep);
+
+        RakomiDiscoveryException ex = await Assert.ThrowsAsync<RakomiDiscoveryException>(() => Discover(handler));
+        Assert.Contains("nested too deeply", ex.Message, StringComparison.Ordinal);
+        Assert.Equal(AsOnly, handler.Requests);
+    }
+
+    [Theory]
+    [InlineData("\\ud800")]
+    [InlineData("\\udc00")]
+    [InlineData("\\ud800A")]
+    [InlineData("\\uDBFF\\\\uDC00")]
+    public async Task An_authorization_server_object_with_an_unpaired_surrogate_stops_discovery(string escape)
+    {
+        string metadata = AuthorizationServerMetadata().ToJsonString();
+        foreach (string body in new[]
+        {
+            "{\"x\":\"" + escape + "\"," + metadata[1..],
+            "{\"" + escape + "\":1," + metadata[1..],
+            "{\"x\": ,\"" + escape + "\"",
+        })
+        {
+            FakeHandler handler = Valid().Json(MetadataUrl, body);
+
+            RakomiDiscoveryException ex = await Assert.ThrowsAsync<RakomiDiscoveryException>(() => Discover(handler));
+            Assert.Contains("unpaired surrogate", ex.Message, StringComparison.Ordinal);
+            Assert.Equal(AsOnly, handler.Requests);
+        }
+    }
+
+    [Theory]
+    [InlineData("\\ud83d\\ude00")]
+    [InlineData("\\\\ud800")]
+    [InlineData("\\\\\\\\")]
+    public async Task Paired_surrogates_and_escaped_backslashes_are_read(string value)
+    {
+        string body = "{\"x\":\"" + value + "\"," + AuthorizationServerMetadata().ToJsonString()[1..];
+        FakeHandler handler = Valid().Json(MetadataUrl, body);
 
         RakomiDiscoveryResult result = await Discover(handler);
 
         Assert.Equal(Issuer, result.Metadata.Issuer);
+        Assert.Equal(new[] { new Uri(MetadataUrl), new Uri(JwksUrl) }, handler.Requests);
+    }
+
+    [Fact]
+    public async Task An_unpaired_surrogate_in_the_key_set_stops_discovery()
+    {
+        FakeHandler handler = Valid(jwks: """{"keys":[{"kty":"RSA","kid":"\ud800"}]}""");
+
+        RakomiDiscoveryException ex = await Assert.ThrowsAsync<RakomiDiscoveryException>(() => Discover(handler));
+        Assert.Contains("unpaired surrogate", ex.Message, StringComparison.Ordinal);
+    }
+
+    [Fact]
+    public async Task An_array_with_an_unpaired_surrogate_falls_through()
+    {
+        FakeHandler handler = Valid().Json(MetadataUrl, "[\"\\ud800\"]");
+
+        RakomiDiscoveryResult result = await Discover(handler);
+
+        Assert.Equal(Issuer, result.Metadata.Issuer);
+        Assert.Equal(new[] { new Uri(MetadataUrl), new Uri(ConfigUrl), new Uri(JwksUrl) }, handler.Requests);
+    }
+
+    [Fact]
+    public async Task Brackets_inside_strings_do_not_count_as_depth()
+    {
+        JsonObject metadata = AuthorizationServerMetadata();
+        metadata["x"] = string.Concat(System.Linq.Enumerable.Repeat("[{", 200)) + "\\\"";
+        FakeHandler handler = Valid().Json(MetadataUrl, metadata.ToJsonString() + "]");
+
+        RakomiDiscoveryResult result = await Discover(handler);
+
+        Assert.Equal(Issuer, result.Metadata.Issuer);
+        Assert.Equal(new[] { new Uri(MetadataUrl), new Uri(ConfigUrl), new Uri(JwksUrl) }, handler.Requests);
+    }
+
+    [Fact]
+    public async Task An_authorization_server_object_at_the_depth_limit_is_read()
+    {
+        string deep = "{\"a\":" + new string('[', 63) + new string(']', 63) + "}";
+        FakeHandler handler = Valid().Json(MetadataUrl, deep);
+
+        RakomiDiscoveryException ex = await Assert.ThrowsAsync<RakomiDiscoveryException>(() => Discover(handler));
+        Assert.DoesNotContain("nested too deeply", ex.Message, StringComparison.Ordinal);
+        Assert.Contains("issuer", ex.Message, StringComparison.Ordinal);
+        Assert.Equal(AsOnly, handler.Requests);
     }
 
     [Theory]
@@ -632,6 +729,69 @@ public sealed class RakomiDiscoveryTests
     public void Show_strips_user_information_and_escapes(string value, string expected)
     {
         Assert.Equal(expected, RakomiDiscovery.Show(value));
+    }
+
+    // DEL, NEL, a C1 control (CSI), RIGHT-TO-LEFT OVERRIDE and LINE SEPARATOR: Cc, Cf and Zl characters.
+    [Theory]
+    [InlineData("\u007F", "\\u007F")]
+    [InlineData("\u0085", "\\u0085")]
+    [InlineData("\u009B", "\\u009B")]
+    [InlineData("\u202E", "\\u202E")]
+    [InlineData("\u2028", "\\u2028")]
+    [InlineData("\u2029", "\\u2029")]
+    [InlineData("\u200E", "\\u200E")]
+    [InlineData("\uFEFF", "\\uFEFF")]
+    public void Show_escapes_control_format_and_separator_characters(string character, string escaped)
+    {
+        string shown = RakomiDiscovery.Show("https://evil" + character + ".example.com");
+
+        Assert.DoesNotContain(character, shown, StringComparison.Ordinal);
+        Assert.Contains(escaped, shown, StringComparison.OrdinalIgnoreCase);
+    }
+
+    [Fact]
+    public void Show_never_shows_a_lone_surrogate()
+    {
+        string shown = RakomiDiscovery.Show("a\uD800b\uDC00");
+
+        Assert.DoesNotContain('\uD800', shown);
+        Assert.DoesNotContain('\uDC00', shown);
+    }
+
+    [Theory]
+    [InlineData("\u007F")]
+    [InlineData("\u0085")]
+    [InlineData("\u009B")]
+    [InlineData("\u202E")]
+    [InlineData("\u2028")]
+    public async Task Messages_escape_unsafe_characters_from_the_document(string character)
+    {
+        FakeHandler mismatch = Valid().Json(MetadataUrl, AuthorizationServerMetadata("https://evil" + character + ".example.com").ToJsonString());
+        RakomiDiscoveryException ex = await Assert.ThrowsAsync<RakomiDiscoveryException>(() => Discover(mismatch));
+        Assert.DoesNotContain(character, ex.Message, StringComparison.Ordinal);
+        Assert.Contains("evil", ex.Message, StringComparison.Ordinal);
+
+        JsonObject metadata = AuthorizationServerMetadata();
+        metadata["a" + character + "_endpoint"] = 1;
+        FakeHandler wrongType = Valid().Json(MetadataUrl, metadata.ToJsonString());
+        ex = await Assert.ThrowsAsync<RakomiDiscoveryException>(() => Discover(wrongType));
+        Assert.DoesNotContain(character, ex.Message, StringComparison.Ordinal);
+        Assert.Contains("_endpoint", ex.Message, StringComparison.Ordinal);
+    }
+
+    [Theory]
+    [InlineData("\u007F")]
+    [InlineData("\u0085")]
+    [InlineData("\u009B")]
+    [InlineData("\u202E")]
+    [InlineData("\u2028")]
+    public async Task Invalid_json_errors_never_quote_the_document(string character)
+    {
+        FakeHandler handler = new FakeHandler().Json(MetadataUrl, character + "{").Json(ConfigUrl, character + "{");
+
+        RakomiDiscoveryException ex = await Assert.ThrowsAsync<RakomiDiscoveryException>(() => Discover(handler));
+        Assert.DoesNotContain(character, ex.ToString(), StringComparison.Ordinal);
+        Assert.Null(ex.InnerException);
     }
 
     [Fact]
