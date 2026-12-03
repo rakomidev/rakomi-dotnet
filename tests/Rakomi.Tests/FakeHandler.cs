@@ -163,3 +163,31 @@ internal sealed class FailingAfterCancellationContent : HttpContent
         }
     }
 }
+
+/// <summary>Content whose stream throws the exception <paramref name="failure"/> makes while it is read.</summary>
+internal sealed class ThrowingContent : HttpContent
+{
+    private readonly Func<Exception> _failure;
+
+    public ThrowingContent(Func<Exception> failure) => _failure = failure;
+
+    protected override Task<Stream> CreateContentReadStreamAsync() => Task.FromResult<Stream>(new ThrowingStream(_failure));
+
+    protected override Task SerializeToStreamAsync(Stream stream, TransportContext? context) => throw _failure();
+
+    protected override bool TryComputeLength(out long length)
+    {
+        length = 0;
+        return false;
+    }
+
+    private sealed class ThrowingStream : MemoryStream
+    {
+        private readonly Func<Exception> _failure;
+
+        public ThrowingStream(Func<Exception> failure) => _failure = failure;
+
+        public override ValueTask<int> ReadAsync(Memory<byte> buffer, CancellationToken cancellationToken = default)
+            => throw _failure();
+    }
+}

@@ -406,6 +406,60 @@ public sealed class RakomiDiscoveryTests
     }
 
     [Fact]
+    public async Task An_oversize_key_set_with_a_length_is_refused_with_the_exact_message()
+    {
+        FakeHandler handler = Valid().Bytes(JwksUrl, new byte[RakomiDiscovery.MaxDocumentBytes + 1]);
+
+        RakomiDiscoveryException ex = await Assert.ThrowsAsync<RakomiDiscoveryException>(() => Discover(handler));
+        Assert.Equal("The document at the jwks_uri is larger than 1048576 bytes.", ex.Message);
+        Assert.Null(ex.InnerException);
+    }
+
+    [Fact]
+    public async Task An_oversize_key_set_without_a_length_is_refused_with_the_exact_message()
+    {
+        FakeHandler handler = Valid().Unsized(JwksUrl, RakomiDiscovery.MaxDocumentBytes + 1);
+
+        RakomiDiscoveryException ex = await Assert.ThrowsAsync<RakomiDiscoveryException>(() => Discover(handler));
+        Assert.Equal("The document at the jwks_uri is larger than 1048576 bytes.", ex.Message);
+        Assert.Null(ex.InnerException);
+        Assert.Equal(new[] { new Uri(MetadataUrl), new Uri(ConfigUrl), new Uri(JwksUrl) }, handler.Requests);
+    }
+
+    [Fact]
+    public async Task A_key_set_body_read_failure_has_the_exact_message_and_no_url()
+    {
+        FakeHandler handler = Valid().Route(JwksUrl, (request, _) => Task.FromResult(new HttpResponseMessage(HttpStatusCode.OK)
+        {
+            RequestMessage = request,
+            Content = new ThrowingContent(() => new HttpRequestException(
+                HttpRequestError.ResponseEnded, "The response ended prematurely at " + JwksUrl)),
+        }));
+
+        RakomiDiscoveryException ex = await Assert.ThrowsAsync<RakomiDiscoveryException>(() => Discover(handler));
+        Assert.Equal("The request to the jwks_uri failed (ResponseEnded).", ex.Message);
+        Assert.Null(ex.InnerException);
+        foreach (string part in new[] { "api.rakomi.com", "jwks.json", "prematurely" })
+        {
+            Assert.DoesNotContain(part, ex.ToString(), StringComparison.Ordinal);
+        }
+    }
+
+    [Fact]
+    public async Task Out_of_memory_while_a_body_is_read_is_not_caught()
+    {
+#pragma warning disable CA2201 // The test throws a runtime-reserved exception on purpose.
+        FakeHandler handler = Valid().Route(JwksUrl, (request, _) => Task.FromResult(new HttpResponseMessage(HttpStatusCode.OK)
+        {
+            RequestMessage = request,
+            Content = new ThrowingContent(() => new OutOfMemoryException()),
+        }));
+#pragma warning restore CA2201
+
+        await Assert.ThrowsAsync<OutOfMemoryException>(() => Discover(handler));
+    }
+
+    [Fact]
     public async Task Refuses_a_non_positive_timeout()
     {
         await Assert.ThrowsAsync<ArgumentOutOfRangeException>(() => Discover(Valid(), timeout: TimeSpan.Zero));
