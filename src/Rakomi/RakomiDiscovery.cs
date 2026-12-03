@@ -23,8 +23,8 @@ namespace Rakomi;
 /// Discovery reads the issuer's metadata from the first of <see cref="DiscoveryUris"/> that yields a JSON object: its
 /// OAuth 2.0 Authorization Server Metadata (RFC 8414), then its OpenID Connect discovery document. A document that cannot
 /// be fetched or read (a failed request, a status other than 200, a redirect, more than 1 MiB, invalid JSON, or JSON
-/// that is not an object) moves on to the next URL. A document that is a JSON object is checked, and any failed check
-/// stops discovery without trying the next URL: its <c>issuer</c> member must equal the issuer discovery was called
+/// that is not an object) moves on to the next URL. A document that is a JSON object (also one nested too deeply to be
+/// read) is checked, and any failed check stops discovery without trying the next URL: its <c>issuer</c> member must equal the issuer discovery was called
 /// with, character for character; it must carry the required members; and its known members must have the right type,
 /// every endpoint URL being an absolute HTTPS URL without user information. Then discovery fetches the JSON Web Key Set
 /// at <c>jwks_uri</c>. Plain HTTP is accepted only for a loopback issuer (<c>localhost</c>, <c>127.0.0.1</c> or
@@ -138,10 +138,11 @@ public static class RakomiDiscovery
             for (int i = 0; i < discoveryUris.Count && metadata is null; i++)
             {
                 Uri uri = discoveryUris[i];
-                JsonDocument configuration;
+                string shown = Show(uri.OriginalString);
+                byte[] body;
                 try
                 {
-                    configuration = await GetJsonAsync(httpClient, uri, Show(uri.OriginalString), loopbackIssuer, timeoutSource.Token).ConfigureAwait(false);
+                    body = await GetBodyAsync(httpClient, uri, shown, loopbackIssuer, timeoutSource.Token).ConfigureAwait(false);
                 }
                 catch (RakomiDiscoveryException ex)
                 {
@@ -153,14 +154,15 @@ public static class RakomiDiscovery
                     continue;
                 }
 
+                JsonDocument? configuration = ParseObject(body, shown, out RakomiDiscoveryException? unreadable);
+                if (configuration is null)
+                {
+                    lastError = unreadable;
+                    continue;
+                }
+
                 using (configuration)
                 {
-                    if (configuration.RootElement.ValueKind != JsonValueKind.Object)
-                    {
-                        lastError = new RakomiDiscoveryException($"The document at {Show(uri.OriginalString)} is not a JSON object.");
-                        continue;
-                    }
-
                     metadata = ParseMetadata(configuration.RootElement, expectedIssuer, openIdConfiguration: i == 1);
                 }
             }
@@ -171,7 +173,9 @@ public static class RakomiDiscovery
                     $"No discovery document was found for {Show(expectedIssuer)}.", HttpStatusCode.NotFound);
             }
 
-            using JsonDocument jwks = await GetJsonAsync(httpClient, metadata.JwksUri, "the jwks_uri", loopbackIssuer, timeoutSource.Token).ConfigureAwait(false);
+            const string jwksShown = "the jwks_uri";
+            byte[] jwksBody = await GetBodyAsync(httpClient, metadata.JwksUri, jwksShown, loopbackIssuer, timeoutSource.Token).ConfigureAwait(false);
+            using JsonDocument jwks = ParseObject(jwksBody, jwksShown, out RakomiDiscoveryException? jwksUnreadable) ?? throw jwksUnreadable!;
             RakomiJsonWebKeySet keys = ParseKeySet(jwks.RootElement);
 
             return new RakomiDiscoveryResult(metadata, keys);
@@ -368,7 +372,7 @@ public static class RakomiDiscovery
         return "\"" + JsonEncodedText.Encode(shown.ToString(), JavaScriptEncoder.UnsafeRelaxedJsonEscaping).Value + "\"";
     }
 
-    private static async Task<JsonDocument> GetJsonAsync(HttpClient httpClient, Uri uri, string shown, bool loopbackIssuer, CancellationToken cancellationToken)
+    private static async Task<byte[]> GetBodyAsync(HttpClient httpClient, Uri uri, string shown, bool loopbackIssuer, CancellationToken cancellationToken)
     {
         if (!IsAcceptableUrl(uri.OriginalString, loopbackIssuer))
         {
@@ -408,20 +412,70 @@ public static class RakomiDiscovery
                 throw new RakomiDiscoveryException($"The document at {shown} is larger than {MaxDocumentBytes} bytes.");
             }
 
-            byte[] body = await ReadBoundedAsync(response.Content, shown, cancellationToken).ConfigureAwait(false);
-            if (!Utf8.IsValid(body))
+            return await ReadBoundedAsync(response.Content, shown, cancellationToken).ConfigureAwait(false);
+        }
+    }
+
+    /// <summary>
+    /// Parses a fetched body whose root must be a JSON object. A body that cannot be read as one (not UTF-8, not JSON,
+    /// a root that is not an object) gives null and the reason in <paramref name="unreadable"/>. A root object the
+    /// parser refuses only because it is nested too deeply was received as an object, so it throws: discovery stops.
+    /// </summary>
+    private static JsonDocument? ParseObject(byte[] body, string shown, out RakomiDiscoveryException? unreadable)
+    {
+        unreadable = null;
+        if (!Utf8.IsValid(body))
+        {
+            unreadable = new RakomiDiscoveryException($"The document at {shown} is not valid UTF-8.");
+            return null;
+        }
+
+        JsonDocument document;
+        try
+        {
+            document = JsonDocument.Parse(body);
+        }
+        catch (JsonException ex)
+        {
+            if (IsObjectNestedTooDeep(body))
             {
-                throw new RakomiDiscoveryException($"The document at {shown} is not valid UTF-8.");
+                throw new RakomiDiscoveryException($"The document at {shown} is a JSON object nested too deeply.", ex);
             }
 
-            try
+            unreadable = new RakomiDiscoveryException($"The document at {shown} is not valid JSON.", ex);
+            return null;
+        }
+
+        if (document.RootElement.ValueKind != JsonValueKind.Object)
+        {
+            document.Dispose();
+            unreadable = new RakomiDiscoveryException($"The document at {shown} is not a JSON object.");
+            return null;
+        }
+
+        return document;
+    }
+
+    /// <summary>
+    /// Whether <paramref name="body"/>, which <see cref="JsonDocument"/> refused, is valid JSON with an object root once
+    /// the nesting limit is lifted. The reader does not recurse, and no body is deeper than its length.
+    /// </summary>
+    private static bool IsObjectNestedTooDeep(byte[] body)
+    {
+        Utf8JsonReader reader = new(body, new JsonReaderOptions { MaxDepth = MaxDocumentBytes });
+        try
+        {
+            if (!reader.Read() || reader.TokenType != JsonTokenType.StartObject)
             {
-                return JsonDocument.Parse(body);
+                return false;
             }
-            catch (JsonException ex)
-            {
-                throw new RakomiDiscoveryException($"The document at {shown} is not valid JSON.", ex);
-            }
+
+            reader.Skip();
+            return !reader.Read();
+        }
+        catch (JsonException)
+        {
+            return false;
         }
     }
 
@@ -457,12 +511,12 @@ public static class RakomiDiscovery
         // The issuer first: a document of another issuer is refused before anything else is looked at.
         if (!root.TryGetProperty("issuer", out JsonElement issuerElement))
         {
-            throw new RakomiDiscoveryException("The required member 'issuer' is missing.");
+            throw new RakomiDiscoveryException($"The required member {Show("issuer")} is missing.");
         }
 
         if (issuerElement.ValueKind != JsonValueKind.String)
         {
-            throw new RakomiDiscoveryException("The member 'issuer' is not a string.");
+            throw new RakomiDiscoveryException($"The member {Show("issuer")} is not a string.");
         }
 
         string issuer = issuerElement.GetString()!;
@@ -478,13 +532,13 @@ public static class RakomiDiscovery
         {
             if (!root.TryGetProperty(name, out JsonElement value))
             {
-                throw new RakomiDiscoveryException($"The required member '{name}' is missing.");
+                throw new RakomiDiscoveryException($"The required member {Show(name)} is missing.");
             }
 
             if ((value.ValueKind == JsonValueKind.String && value.GetString()!.Length == 0)
                 || (value.ValueKind == JsonValueKind.Array && value.GetArrayLength() == 0))
             {
-                throw new RakomiDiscoveryException($"The required member '{name}' is empty.");
+                throw new RakomiDiscoveryException($"The required member {Show(name)} is empty.");
             }
         }
 
@@ -495,27 +549,27 @@ public static class RakomiDiscovery
             {
                 if (member.Value.ValueKind != JsonValueKind.String)
                 {
-                    throw new RakomiDiscoveryException($"The member '{name}' is not a string.");
+                    throw new RakomiDiscoveryException($"The member {Show(name)} is not a string.");
                 }
 
                 if (!IsAcceptableUrl(member.Value.GetString()!, loopbackIssuer))
                 {
                     throw new RakomiDiscoveryException(
-                        $"The member '{name}' is not an absolute HTTPS URL without user information.");
+                        $"The member {Show(name)} is not an absolute HTTPS URL without user information.");
                 }
             }
             else if (Array.IndexOf(StringArrayMembers, name) >= 0)
             {
                 if (member.Value.ValueKind != JsonValueKind.Array)
                 {
-                    throw new RakomiDiscoveryException($"The member '{name}' is not an array.");
+                    throw new RakomiDiscoveryException($"The member {Show(name)} is not an array.");
                 }
 
                 foreach (JsonElement item in member.Value.EnumerateArray())
                 {
                     if (item.ValueKind != JsonValueKind.String)
                     {
-                        throw new RakomiDiscoveryException($"The member '{name}' holds a value that is not a string.");
+                        throw new RakomiDiscoveryException($"The member {Show(name)} holds a value that is not a string.");
                     }
                 }
             }
