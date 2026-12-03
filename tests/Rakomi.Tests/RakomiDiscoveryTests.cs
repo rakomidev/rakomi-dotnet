@@ -787,6 +787,9 @@ public sealed class RakomiDiscoveryTests
     [InlineData("\u2029", "\\u2029")]
     [InlineData("\u200E", "\\u200E")]
     [InlineData("\uFEFF", "\\uFEFF")]
+    [InlineData("\uE000", "\\uE000")]
+    [InlineData("\u0378", "\\u0378")]
+    [InlineData("\U000F0000", "\\uDB80\\uDC00")]
     public void Show_escapes_control_format_and_separator_characters(string character, string escaped)
     {
         string shown = RakomiDiscovery.Show("https://evil" + character + ".example.com");
@@ -810,6 +813,8 @@ public sealed class RakomiDiscoveryTests
     [InlineData("\u009B")]
     [InlineData("\u202E")]
     [InlineData("\u2028")]
+    [InlineData("\uE000")]
+    [InlineData("\u0378")]
     public async Task Messages_escape_unsafe_characters_from_the_document(string character)
     {
         FakeHandler mismatch = Valid().Json(MetadataUrl, AuthorizationServerMetadata("https://evil" + character + ".example.com").ToJsonString());

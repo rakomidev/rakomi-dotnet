@@ -368,8 +368,9 @@ public static class RakomiDiscovery
 
     /// <summary>
     /// Appends <paramref name="rune"/> as a JSON string would hold it, escaping a quote, a backslash and every
-    /// character of the Unicode categories Cc, Cf, Zl and Zp (DEL, C1 controls, NEL, bidirectional controls,
-    /// U+2028, U+2029). A lone surrogate never gets here: <see cref="string.EnumerateRunes"/> gives U+FFFD for it.
+    /// character of the Unicode categories Cc, Cf, Zl, Zp, Cn and Co (DEL, C1 controls, NEL, bidirectional controls,
+    /// U+2028, U+2029, code points unassigned in the runtime's Unicode tables, private use characters).
+    /// A lone surrogate never gets here: <see cref="string.EnumerateRunes"/> gives U+FFFD for it.
     /// </summary>
     private static void AppendEscaped(StringBuilder shown, Rune rune)
     {
@@ -398,6 +399,8 @@ public static class RakomiDiscovery
             case UnicodeCategory.Format:
             case UnicodeCategory.LineSeparator:
             case UnicodeCategory.ParagraphSeparator:
+            case UnicodeCategory.OtherNotAssigned:
+            case UnicodeCategory.PrivateUse:
                 Span<char> units = stackalloc char[2];
                 int length = rune.EncodeToUtf16(units);
                 for (int i = 0; i < length; i++)
