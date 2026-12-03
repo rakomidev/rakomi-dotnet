@@ -380,6 +380,67 @@ public sealed class RakomiDiscoveryTests
         Assert.Equal(new[] { new Uri(MetadataUrl) }, handler.Requests);
     }
 
+    public static TheoryData<string> JwksAnswersAfterTheDeadline() => new() { "404", "503", "oversize", "not-json", "empty-keys" };
+
+    [Theory]
+    [MemberData(nameof(JwksAnswersAfterTheDeadline))]
+    public async Task A_key_set_answering_normally_after_the_deadline_is_the_timeout(string answer)
+    {
+        FakeHandler handler = Valid().Route(JwksUrl, async (request, ct) =>
+        {
+            try
+            {
+                await Task.Delay(TimeSpan.FromSeconds(30), ct);
+            }
+            catch (OperationCanceledException)
+            {
+            }
+
+            return answer switch
+            {
+                "404" => new HttpResponseMessage(HttpStatusCode.NotFound) { RequestMessage = request },
+                "503" => new HttpResponseMessage(HttpStatusCode.ServiceUnavailable) { RequestMessage = request },
+                "oversize" => new HttpResponseMessage(HttpStatusCode.OK)
+                {
+                    RequestMessage = request,
+                    Content = new ByteArrayContent(new byte[RakomiDiscovery.MaxDocumentBytes + 1]),
+                },
+                "not-json" => new HttpResponseMessage(HttpStatusCode.OK) { RequestMessage = request, Content = new StringContent("not json") },
+                _ => new HttpResponseMessage(HttpStatusCode.OK) { RequestMessage = request, Content = new StringContent("""{"keys":[]}""") },
+            };
+        });
+
+        RakomiDiscoveryException ex = await Assert.ThrowsAsync<RakomiDiscoveryException>(
+            () => Discover(handler, timeout: TimeSpan.FromMilliseconds(100)));
+        Assert.Contains("timed out", ex.Message, StringComparison.Ordinal);
+        Assert.Null(ex.InnerException);
+    }
+
+    [Theory]
+    [InlineData(HttpStatusCode.NotFound)]
+    [InlineData(HttpStatusCode.ServiceUnavailable)]
+    public async Task The_last_discovery_url_answering_after_the_deadline_is_the_timeout(HttpStatusCode status)
+    {
+        FakeHandler handler = new FakeHandler().Route(ConfigUrl, async (request, ct) =>
+        {
+            try
+            {
+                await Task.Delay(TimeSpan.FromSeconds(30), ct);
+            }
+            catch (OperationCanceledException)
+            {
+            }
+
+            return new HttpResponseMessage(status) { RequestMessage = request };
+        });
+
+        RakomiDiscoveryException ex = await Assert.ThrowsAsync<RakomiDiscoveryException>(
+            () => Discover(handler, timeout: TimeSpan.FromMilliseconds(100)));
+        Assert.Contains("timed out", ex.Message, StringComparison.Ordinal);
+        Assert.Null(ex.InnerException);
+        Assert.Equal(new[] { new Uri(MetadataUrl), new Uri(ConfigUrl) }, handler.Requests);
+    }
+
     [Fact]
     public async Task A_body_read_failure_after_the_deadline_is_a_timeout()
     {

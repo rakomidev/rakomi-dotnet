@@ -178,9 +178,19 @@ public static class RakomiDiscovery
             }
 
             const string jwksShown = "the jwks_uri";
-            byte[] jwksBody = await GetBodyAsync(httpClient, metadata.JwksUri, jwksShown, loopbackIssuer, timeoutSource.Token).ConfigureAwait(false);
-            using JsonDocument jwks = ParseObject(jwksBody, jwksShown, out RakomiDiscoveryException? jwksUnreadable) ?? throw jwksUnreadable!;
-            RakomiJsonWebKeySet keys = ParseKeySet(jwks.RootElement);
+            RakomiJsonWebKeySet keys;
+            try
+            {
+                byte[] jwksBody = await GetBodyAsync(httpClient, metadata.JwksUri, jwksShown, loopbackIssuer, timeoutSource.Token).ConfigureAwait(false);
+                using JsonDocument jwks = ParseObject(jwksBody, jwksShown, out RakomiDiscoveryException? jwksUnreadable) ?? throw jwksUnreadable!;
+                keys = ParseKeySet(jwks.RootElement);
+            }
+            catch (RakomiDiscoveryException)
+            {
+                // A deadline that passed while the jwks_uri answered normally is the timeout, not the key set error.
+                timeoutSource.Token.ThrowIfCancellationRequested();
+                throw;
+            }
 
             return new RakomiDiscoveryResult(metadata, keys);
         }
