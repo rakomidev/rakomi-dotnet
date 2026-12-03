@@ -1,5 +1,20 @@
 # Changelog
 
+## 0.2.5
+
+Security: the deadline is never a fall-through, and a handler's cancellation exception is never passed on.
+
+- When the timeout passes while the caller's `HttpClient` answers a discovery URL normally (a status other than 200, a
+  body over the size limit, a redirect), discovery now ends with the timeout `RakomiDiscoveryException`. Before, it
+  moved on to the next discovery URL; for the last discovery URL it is the timeout too, not the last failure.
+- The same holds for the `jwks_uri`: a status other than 200 or a body over the size limit after the timeout passed
+  is the timeout error; before, it was reported as the key set error.
+- On the caller's cancellation `DiscoverAsync` throws its own `OperationCanceledException` (with the caller's token
+  and no `InnerException`); before, an `OperationCanceledException` a handler threw passed through as it was, with
+  its message and inner exception, which can name the URL or its host.
+- Tests: the exact message of an oversize or failed body read (no part of the URL in it), and an
+  `OutOfMemoryException` while a body is read is not caught.
+
 ## 0.2.4
 
 Security: a timeout or cancellation never carries or turns into the exception a handler threw.
