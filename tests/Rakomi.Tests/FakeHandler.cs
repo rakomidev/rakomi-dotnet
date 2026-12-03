@@ -124,3 +124,42 @@ internal sealed class FailingContent : HttpContent
             => throw new IOException("Unable to read data from the transport connection to " + _url);
     }
 }
+
+/// <summary>Content whose stream waits for cancellation and then fails with an IOException naming the URL.</summary>
+internal sealed class FailingAfterCancellationContent : HttpContent
+{
+    private readonly string _url;
+
+    public FailingAfterCancellationContent(string url) => _url = url;
+
+    protected override Task<Stream> CreateContentReadStreamAsync() => Task.FromResult<Stream>(new WaitingStream(_url));
+
+    protected override Task SerializeToStreamAsync(Stream stream, TransportContext? context)
+        => throw new IOException("Unable to read data from the transport connection to " + _url);
+
+    protected override bool TryComputeLength(out long length)
+    {
+        length = 0;
+        return false;
+    }
+
+    private sealed class WaitingStream : MemoryStream
+    {
+        private readonly string _url;
+
+        public WaitingStream(string url) => _url = url;
+
+        public override async ValueTask<int> ReadAsync(Memory<byte> buffer, CancellationToken cancellationToken = default)
+        {
+            try
+            {
+                await Task.Delay(TimeSpan.FromSeconds(30), cancellationToken);
+            }
+            catch (OperationCanceledException)
+            {
+            }
+
+            throw new IOException("Unable to read data from the transport connection to " + _url);
+        }
+    }
+}
