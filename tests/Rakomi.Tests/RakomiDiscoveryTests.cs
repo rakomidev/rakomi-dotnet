@@ -414,15 +414,67 @@ public sealed class RakomiDiscoveryTests
         Assert.Equal(Issuer, result.Metadata.Issuer);
     }
 
-    [Fact]
-    public async Task An_authorization_server_document_nested_too_deep_falls_through()
+    [Theory]
+    [InlineData(65)]
+    [InlineData(200)]
+    [InlineData(100_000)]
+    public async Task An_authorization_server_object_nested_too_deep_stops_discovery(int depth)
     {
-        string deep = "{\"a\":" + new string('[', 200) + new string(']', 200) + "}";
+        string deep = "{\"a\":" + new string('[', depth) + new string(']', depth) + "}";
+        FakeHandler handler = Valid().Json(MetadataUrl, " \r\n\t" + deep);
+
+        await Assert.ThrowsAsync<RakomiDiscoveryException>(() => Discover(handler));
+        Assert.Equal(AsOnly, handler.Requests);
+    }
+
+    [Fact]
+    public async Task An_authorization_server_array_nested_too_deep_falls_through()
+    {
+        string deep = new string('[', 200) + new string(']', 200);
         FakeHandler handler = Valid().Json(MetadataUrl, deep);
 
         RakomiDiscoveryResult result = await Discover(handler);
 
         Assert.Equal(Issuer, result.Metadata.Issuer);
+        Assert.Equal(new[] { new Uri(MetadataUrl), new Uri(ConfigUrl), new Uri(JwksUrl) }, handler.Requests);
+    }
+
+    [Fact]
+    public async Task An_authorization_server_object_that_is_deep_and_malformed_falls_through()
+    {
+        string deep = "{\"a\":" + new string('[', 200) + new string(']', 199) + "}";
+        FakeHandler handler = Valid().Json(MetadataUrl, deep);
+
+        RakomiDiscoveryResult result = await Discover(handler);
+
+        Assert.Equal(Issuer, result.Metadata.Issuer);
+    }
+
+    [Theory]
+    [InlineData("\\u0000")]
+    [InlineData("a\\u0000b")]
+    [InlineData("issuer\\u0000")]
+    public async Task An_authorization_server_object_with_a_nul_key_stops_discovery(string escapedKey)
+    {
+        string metadata = AuthorizationServerMetadata("https://evil.example.com").ToJsonString();
+        string body = "{\"" + escapedKey + "\":1," + metadata[1..];
+        FakeHandler handler = Valid().Json(MetadataUrl, body);
+
+        await Assert.ThrowsAsync<RakomiDiscoveryException>(() => Discover(handler));
+        Assert.Equal(AsOnly, handler.Requests);
+    }
+
+    [Fact]
+    public async Task A_valid_authorization_server_object_with_a_nul_key_is_read()
+    {
+        string metadata = AuthorizationServerMetadata().ToJsonString();
+        string body = "{\"x\\u0000\":1," + metadata[1..];
+        FakeHandler handler = Valid().Json(MetadataUrl, body);
+
+        RakomiDiscoveryResult result = await Discover(handler);
+
+        Assert.Equal(Issuer, result.Metadata.Issuer);
+        Assert.Equal(new[] { new Uri(MetadataUrl), new Uri(JwksUrl) }, handler.Requests);
     }
 
     public static TheoryData<string, string> WrongTypes => new()
