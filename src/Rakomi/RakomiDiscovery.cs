@@ -46,7 +46,7 @@ public static class RakomiDiscovery
 
     private const string AuthorizationServerWellKnownPath = "/.well-known/oauth-authorization-server";
 
-    private static readonly string[] PrivateKeyMembers = { "d", "p", "q", "dp", "dq", "qi", "k" };
+    private static readonly string[] PrivateKeyMembers = { "d", "p", "q", "dp", "dq", "qi", "oth", "k" };
 
     private static readonly SearchValues<char> AuthorityEnd = SearchValues.Create("/?#");
 

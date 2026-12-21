@@ -213,6 +213,7 @@ public sealed class RakomiDiscoveryTests
     [InlineData("""{"keys":[{"kid":"k1"}]}""")]
     [InlineData("""{"keys":[{"kty":"RSA","n":"AQAB","e":"AQAB","d":"AQAB"}]}""")]
     [InlineData("""{"keys":[{"kty":"oct","k":"c2VjcmV0"}]}""")]
+    [InlineData("""{"keys":[{"kty":"RSA","n":"AQAB","e":"AQAB","oth":[{"r":"AQAB","d":"AQAB","t":"AQAB"}]}]}""")]
     [InlineData("""{"keys":["x"]}""")]
     public async Task Refuses_an_invalid_key_set(string jwks)
     {
