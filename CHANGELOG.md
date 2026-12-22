@@ -1,5 +1,11 @@
 # Changelog
 
+## Unreleased
+
+Breaking: a JSON Web Key Set in which a key carries the `oth` member (the private other-primes information of a
+multi-prime RSA key, RFC 7518 section 6.3.2.7) is refused with a `RakomiDiscoveryException`, like one that carries
+`d`, `p`, `q`, `dp`, `dq`, `qi` or `k`. Before, such a set was returned as it was.
+
 ## 0.2.5
 
 Security: the deadline is never a fall-through, and a handler's cancellation exception is never passed on.
