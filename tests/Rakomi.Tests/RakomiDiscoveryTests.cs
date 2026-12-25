@@ -77,14 +77,14 @@ public sealed class RakomiDiscoveryTests
     public async Task Issuer_with_a_path_gets_the_well_known_suffix_after_the_path()
     {
         JsonObject configuration = Configuration();
-        configuration["issuer"] = "https://id.example.com/tenant";
+        configuration["issuer"] = "https://api.rakomi.com/tenant";
         FakeHandler handler = new FakeHandler()
-            .Json("https://id.example.com/tenant/.well-known/openid-configuration", configuration.ToJsonString())
+            .Json("https://api.rakomi.com/tenant/.well-known/openid-configuration", configuration.ToJsonString())
             .Json(JwksUrl, Jwks);
 
-        RakomiDiscoveryResult result = await Discover(handler, "https://id.example.com/tenant");
+        RakomiDiscoveryResult result = await Discover(handler, "https://api.rakomi.com/tenant");
 
-        Assert.Equal("https://id.example.com/tenant", result.Metadata.Issuer);
+        Assert.Equal("https://api.rakomi.com/tenant", result.Metadata.Issuer);
     }
 
     [Theory]

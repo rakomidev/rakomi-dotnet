@@ -8,8 +8,9 @@ using System.Net;
 using System.Net.Http;
 using System.Net.Http.Headers;
 using System.Text;
-using System.Text.Unicode;
 using System.Text.Json;
+using System.Text.RegularExpressions;
+using System.Text.Unicode;
 using System.Threading;
 using System.Threading.Tasks;
 
@@ -26,14 +27,16 @@ namespace Rakomi;
 /// that is not an object) moves on to the next URL. A document that is a JSON object (also one that starts as an object
 /// and nests more than 64 levels deep or holds an unpaired surrogate escape, even when it is malformed) is checked, and any failed check stops discovery without trying the next URL: its <c>issuer</c> member must equal the issuer discovery was called
 /// with, character for character; it must carry the required members; and its known members must have the right type,
-/// every endpoint URL being an absolute HTTPS URL without user information. Then discovery fetches the JSON Web Key Set
+/// every endpoint URL being an absolute HTTPS URL without user information. <c>jwks_uri</c> and every <c>*_endpoint</c>
+/// other than <c>authorization_endpoint</c> and <c>end_session_endpoint</c> must be on the origin (scheme, host, port) the
+/// document was read from, so a client secret, a code or a token never goes to another host. Then discovery fetches the JSON Web Key Set
 /// at <c>jwks_uri</c>. Plain HTTP is accepted only for a loopback issuer (<c>localhost</c>, <c>127.0.0.1</c> or
 /// <c>[::1]</c>) and, in its documents, only for URLs on such a host. The whole call has one timeout.
 /// There is no default issuer: pass the issuer of the environment whose tokens you accept, exactly as its tokens
 /// carry it in <c>iss</c>. <c>https://api.rakomi.com</c> on its own is the issuer of the Rakomi platform, not of
 /// your tenant, and its keys never verify your tokens.
 /// </remarks>
-public static class RakomiDiscovery
+public static partial class RakomiDiscovery
 {
     /// <summary>The timeout of a whole discovery call unless one is given: 10 seconds.</summary>
     public static readonly TimeSpan DefaultTimeout = TimeSpan.FromSeconds(10);
@@ -42,11 +45,16 @@ public static class RakomiDiscovery
 
     internal const int MaxShownLength = 80;
 
+    private const string InvalidDocument = "discovery/invalid_document";
+
     private const string WellKnownPath = "/.well-known/openid-configuration";
 
     private const string AuthorizationServerWellKnownPath = "/.well-known/oauth-authorization-server";
 
     private static readonly string[] PrivateKeyMembers = { "d", "p", "q", "dp", "dq", "qi", "oth", "k" };
+
+    /// <summary>Endpoints the browser is sent to: they receive no credential, code or token from this library.</summary>
+    private static readonly string[] BrowserEndpoints = { "authorization_endpoint", "end_session_endpoint" };
 
     private static readonly SearchValues<char> AuthorityEnd = SearchValues.Create("/?#");
 
@@ -70,10 +78,11 @@ public static class RakomiDiscovery
         "token_endpoint_auth_methods_supported", "code_challenge_methods_supported", "claims_supported",
     };
 
-    private static readonly Lazy<HttpClient> SharedClient = new(() =>
+    internal static readonly Lazy<HttpClient> SharedClient = new(() =>
         new HttpClient(new SocketsHttpHandler
         {
             AllowAutoRedirect = false,
+            UseCookies = false,
             PooledConnectionLifetime = TimeSpan.FromMinutes(5),
         })
         {
@@ -124,9 +133,18 @@ public static class RakomiDiscovery
             throw new ArgumentOutOfRangeException(nameof(timeout), timeout, "The timeout must be positive.");
         }
 
-        string expectedIssuer = ValidateIssuer(issuer);
+        return (await ReadAsync(issuer.OriginalString, httpClient, timeout, cancellationToken).ConfigureAwait(false)).Result;
+    }
+
+    /// <summary>Discovery with the seconds the key set may be kept: the <c>max-age</c> of its answer, if it names one.</summary>
+    internal static async Task<(RakomiDiscoveryResult Result, int? KeysMaxAge)> ReadAsync(
+        string expectedIssuer,
+        HttpClient httpClient,
+        TimeSpan timeout,
+        CancellationToken cancellationToken)
+    {
+        IReadOnlyList<Uri> discoveryUris = UrisOf(expectedIssuer);
         bool loopbackIssuer = IsLoopbackHost(HostOf(expectedIssuer));
-        IReadOnlyList<Uri> discoveryUris = DiscoveryUris(issuer);
 
         using CancellationTokenSource timeoutSource = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken);
         timeoutSource.CancelAfter(timeout);
@@ -142,7 +160,7 @@ public static class RakomiDiscovery
                 byte[] body;
                 try
                 {
-                    body = await GetBodyAsync(httpClient, uri, shown, loopbackIssuer, timeoutSource.Token).ConfigureAwait(false);
+                    body = (await GetBodyAsync(httpClient, uri, shown, loopbackIssuer, timeoutSource.Token).ConfigureAwait(false)).Body;
                 }
                 catch (RakomiDiscoveryException ex)
                 {
@@ -177,33 +195,55 @@ public static class RakomiDiscovery
                     $"No discovery document was found for {Show(expectedIssuer)}.", HttpStatusCode.NotFound);
             }
 
-            const string jwksShown = "the jwks_uri";
-            RakomiJsonWebKeySet keys;
-            try
-            {
-                byte[] jwksBody = await GetBodyAsync(httpClient, metadata.JwksUri, jwksShown, loopbackIssuer, timeoutSource.Token).ConfigureAwait(false);
-                using JsonDocument jwks = ParseObject(jwksBody, jwksShown, out RakomiDiscoveryException? jwksUnreadable) ?? throw jwksUnreadable!;
-                keys = ParseKeySet(jwks.RootElement);
-            }
-            catch (RakomiDiscoveryException)
-            {
-                // A deadline that passed while the jwks_uri answered normally is the timeout, not the key set error.
-                timeoutSource.Token.ThrowIfCancellationRequested();
-                throw;
-            }
-
-            return new RakomiDiscoveryResult(metadata, keys);
+            (RakomiJsonWebKeySet keys, int? maxAge) = await GetKeySetAsync(httpClient, metadata.JwksUri, loopbackIssuer, timeoutSource.Token).ConfigureAwait(false);
+            return (new RakomiDiscoveryResult(metadata, keys), maxAge);
         }
         catch (OperationCanceledException) when (!cancellationToken.IsCancellationRequested)
         {
             // No InnerException: an exception a handler threw on cancellation can name the jwks_uri host.
-            throw new RakomiDiscoveryException($"Discovery of {Show(expectedIssuer)} timed out after {timeout.TotalSeconds:0.###} s.");
+            throw new RakomiDiscoveryException($"Discovery of {Show(expectedIssuer)} timed out after {timeout.TotalSeconds:0.###} s.", "discovery/timeout");
         }
         catch (OperationCanceledException)
         {
             // The caller's cancellation, as a new exception: the one a handler threw can carry the URL in its message
             // or inner exception.
             throw new OperationCanceledException(cancellationToken);
+        }
+    }
+
+    /// <summary>The key set alone, from the <c>jwks_uri</c> of metadata that was checked, with the seconds it may be kept.</summary>
+    internal static async Task<(RakomiJsonWebKeySet Keys, int? MaxAge)> ReadKeySetAsync(Uri jwksUri, HttpClient httpClient, TimeSpan timeout)
+    {
+        using CancellationTokenSource timeoutSource = new(timeout);
+        try
+        {
+            // The metadata rules allow plain HTTP only on a loopback host, for a loopback issuer.
+            return await GetKeySetAsync(httpClient, jwksUri, loopbackIssuer: true, timeoutSource.Token).ConfigureAwait(false);
+        }
+        catch (OperationCanceledException)
+        {
+            throw new RakomiDiscoveryException($"The request to the jwks_uri timed out after {timeout.TotalSeconds:0.###} s.", "discovery/timeout");
+        }
+    }
+
+    private static async Task<(RakomiJsonWebKeySet Keys, int? MaxAge)> GetKeySetAsync(
+        HttpClient httpClient,
+        Uri jwksUri,
+        bool loopbackIssuer,
+        CancellationToken cancellationToken)
+    {
+        const string shown = "the jwks_uri";
+        try
+        {
+            (byte[] body, int? maxAge) = await GetBodyAsync(httpClient, jwksUri, shown, loopbackIssuer, cancellationToken).ConfigureAwait(false);
+            using JsonDocument jwks = ParseObject(body, shown, out RakomiDiscoveryException? unreadable) ?? throw unreadable!;
+            return (ParseKeySet(jwks.RootElement), maxAge);
+        }
+        catch (RakomiDiscoveryException)
+        {
+            // A deadline that passed while the jwks_uri answered normally is the timeout, not the key set error.
+            cancellationToken.ThrowIfCancellationRequested();
+            throw;
         }
     }
 
@@ -221,7 +261,12 @@ public static class RakomiDiscovery
     public static IReadOnlyList<Uri> DiscoveryUris(Uri issuer)
     {
         ArgumentNullException.ThrowIfNull(issuer);
-        string text = ValidateIssuer(issuer);
+        return UrisOf(issuer.OriginalString);
+    }
+
+    internal static IReadOnlyList<Uri> UrisOf(string text)
+    {
+        ValidateIssuer(text);
         int authorityStart = text.IndexOf("://", StringComparison.Ordinal) + 3;
         int pathStart = text.IndexOf('/', authorityStart);
         string origin = pathStart < 0 ? text : text[..pathStart];
@@ -233,19 +278,16 @@ public static class RakomiDiscovery
         };
     }
 
-    private static string ValidateIssuer(Uri issuer)
+    private static void ValidateIssuer(string text)
     {
-        string text = issuer.OriginalString;
-        if (!issuer.IsAbsoluteUri
-            || text.Contains('?', StringComparison.Ordinal)
+        if (text.Contains('?', StringComparison.Ordinal)
             || text.Contains('#', StringComparison.Ordinal)
             || !IsAcceptableUrl(text, loopbackIssuer: true))
         {
             throw new RakomiDiscoveryException(
-                "The issuer must be an absolute HTTPS URL (plain HTTP only on localhost, 127.0.0.1 or [::1]) without user information, a query or a fragment.");
+                "The issuer must be an absolute HTTPS URL (plain HTTP only on localhost, 127.0.0.1 or [::1]) without user information, a query or a fragment.",
+                string.IsNullOrWhiteSpace(text) ? "config/missing_issuer" : "config/invalid_issuer");
         }
-
-        return text;
     }
 
     /// <summary>
@@ -444,7 +486,7 @@ public static class RakomiDiscovery
     /// else when aborted) is cancellation too, so it ends as the caller's cancellation or the timeout. Fatal exceptions
     /// are not caught.
     /// </summary>
-    private static async Task<byte[]> GetBodyAsync(HttpClient httpClient, Uri uri, string shown, bool loopbackIssuer, CancellationToken cancellationToken)
+    private static async Task<(byte[] Body, int? MaxAge)> GetBodyAsync(HttpClient httpClient, Uri uri, string shown, bool loopbackIssuer, CancellationToken cancellationToken)
     {
         if (!IsAcceptableUrl(uri.OriginalString, loopbackIssuer))
         {
@@ -482,12 +524,12 @@ public static class RakomiDiscovery
 
             if (response.Content.Headers.ContentLength > MaxDocumentBytes)
             {
-                throw new RakomiDiscoveryException($"The document at {shown} is larger than {MaxDocumentBytes} bytes.");
+                throw new RakomiDiscoveryException($"The document at {shown} is larger than {MaxDocumentBytes} bytes.", "discovery/too_large");
             }
 
             try
             {
-                return await ReadBoundedAsync(response.Content, shown, cancellationToken).ConfigureAwait(false);
+                return (await ReadBoundedAsync(response.Content, shown, cancellationToken).ConfigureAwait(false), MaxAge(response));
             }
             catch (Exception ex) when (ex is not OperationCanceledException and not RakomiDiscoveryException && !IsFatal(ex))
             {
@@ -497,8 +539,18 @@ public static class RakomiDiscovery
         }
     }
 
+    /// <summary>The seconds of the <c>max-age</c> directive of <paramref name="response"/>, whatever else the header holds.</summary>
+    private static int? MaxAge(HttpResponseMessage response)
+        => response.Headers.NonValidated.TryGetValues("Cache-Control", out HeaderStringValues values)
+            && MaxAgePattern().Match(values.ToString()) is { Success: true } match
+            ? (int)Math.Min(int.MaxValue, long.Parse(match.Groups[1].ValueSpan, NumberStyles.None, CultureInfo.InvariantCulture))
+            : null;
+
+    [GeneratedRegex(@"(?:^|[,\s])max-age=([0-9]{1,10})(?:$|[,\s;])", RegexOptions.IgnoreCase | RegexOptions.CultureInvariant)]
+    private static partial Regex MaxAgePattern();
+
     /// <summary>An exception no request failure may swallow: the process is out of memory or corrupted.</summary>
-    private static bool IsFatal(Exception ex) => ex is OutOfMemoryException or AccessViolationException;
+    internal static bool IsFatal(Exception ex) => ex is OutOfMemoryException or AccessViolationException;
 
     /// <summary>
     /// The error for a request that failed with <paramref name="cause"/>, which it does not carry: only the
@@ -532,7 +584,7 @@ public static class RakomiDiscovery
             // A body that starts as an object was received as one: it stops discovery, malformed or not.
             if (startsAsObject)
             {
-                throw new RakomiDiscoveryException($"The document at {shown} is a JSON object {refusal}.");
+                throw new RakomiDiscoveryException($"The document at {shown} is a JSON object {refusal}.", InvalidDocument);
             }
 
             unreadable = new RakomiDiscoveryException($"The document at {shown} is not valid JSON.");
@@ -569,7 +621,7 @@ public static class RakomiDiscovery
     /// counting the brackets outside strings; or a string holds a <c>\u</c> escape of a UTF-16 surrogate that is not
     /// half of a pair, which the parser accepts but no member name or string value can be read from.
     /// </summary>
-    private static string? Refusal(ReadOnlySpan<byte> body)
+    internal static string? Refusal(ReadOnlySpan<byte> body)
     {
         const int maxDepth = 64; // JsonDocument.Parse with default options
         int depth = 0;
@@ -638,7 +690,7 @@ public static class RakomiDiscovery
             ? unit
             : null;
 
-    private static async Task<byte[]> ReadBoundedAsync(HttpContent content, string shown, CancellationToken cancellationToken)
+    internal static async Task<byte[]> ReadBoundedAsync(HttpContent content, string shown, CancellationToken cancellationToken)
     {
         Stream stream = await content.ReadAsStreamAsync(cancellationToken).ConfigureAwait(false);
         await using (stream.ConfigureAwait(false))
@@ -650,7 +702,7 @@ public static class RakomiDiscovery
             {
                 if (buffer.Length + read > MaxDocumentBytes)
                 {
-                    throw new RakomiDiscoveryException($"The document at {shown} is larger than {MaxDocumentBytes} bytes.");
+                    throw new RakomiDiscoveryException($"The document at {shown} is larger than {MaxDocumentBytes} bytes.", "discovery/too_large");
                 }
 
                 buffer.Write(chunk, 0, read);
@@ -664,40 +716,41 @@ public static class RakomiDiscovery
     {
         if (root.ValueKind != JsonValueKind.Object)
         {
-            throw new RakomiDiscoveryException("The provider metadata is not a JSON object.");
+            throw new RakomiDiscoveryException("The provider metadata is not a JSON object.", InvalidDocument);
         }
 
         // The issuer first: a document of another issuer is refused before anything else is looked at.
         if (!root.TryGetProperty("issuer", out JsonElement issuerElement))
         {
-            throw new RakomiDiscoveryException($"The required member {Show("issuer")} is missing.");
+            throw new RakomiDiscoveryException($"The required member {Show("issuer")} is missing.", InvalidDocument);
         }
 
         if (issuerElement.ValueKind != JsonValueKind.String)
         {
-            throw new RakomiDiscoveryException($"The member {Show("issuer")} is not a string.");
+            throw new RakomiDiscoveryException($"The member {Show("issuer")} is not a string.", InvalidDocument);
         }
 
         string issuer = issuerElement.GetString()!;
         if (!string.Equals(issuer, expectedIssuer, StringComparison.Ordinal))
         {
             throw new RakomiDiscoveryException(
-                $"The provider metadata names the issuer {Show(issuer)}, not the expected {Show(expectedIssuer)}.");
+                $"The provider metadata names the issuer {Show(issuer)}, not the expected {Show(expectedIssuer)}.", "discovery/issuer_mismatch");
         }
 
         bool loopbackIssuer = IsLoopbackHost(HostOf(expectedIssuer));
+        Uri issuerUri = new(expectedIssuer); // both discovery URLs are on its origin
 
         foreach (string name in openIdConfiguration ? OpenIdRequiredMembers : AuthorizationServerRequiredMembers)
         {
             if (!root.TryGetProperty(name, out JsonElement value))
             {
-                throw new RakomiDiscoveryException($"The required member {Show(name)} is missing.");
+                throw new RakomiDiscoveryException($"The required member {Show(name)} is missing.", InvalidDocument);
             }
 
             if ((value.ValueKind == JsonValueKind.String && value.GetString()!.Length == 0)
                 || (value.ValueKind == JsonValueKind.Array && value.GetArrayLength() == 0))
             {
-                throw new RakomiDiscoveryException($"The required member {Show(name)} is empty.");
+                throw new RakomiDiscoveryException($"The required member {Show(name)} is empty.", InvalidDocument);
             }
         }
 
@@ -708,27 +761,34 @@ public static class RakomiDiscovery
             {
                 if (member.Value.ValueKind != JsonValueKind.String)
                 {
-                    throw new RakomiDiscoveryException($"The member {Show(name)} is not a string.");
+                    throw new RakomiDiscoveryException($"The member {Show(name)} is not a string.", InvalidDocument);
                 }
 
                 if (!IsAcceptableUrl(member.Value.GetString()!, loopbackIssuer))
                 {
                     throw new RakomiDiscoveryException(
-                        $"The member {Show(name)} is not an absolute HTTPS URL without user information.");
+                        $"The member {Show(name)} is not an absolute HTTPS URL without user information.", InvalidDocument);
+                }
+
+                if (Array.IndexOf(BrowserEndpoints, name) < 0 && !SameOrigin(new Uri(member.Value.GetString()!), issuerUri))
+                {
+                    // A client secret, a code or a token sent there would go to another host.
+                    throw new RakomiDiscoveryException(
+                        $"The member {Show(name)} is not on the origin the document was read from.", InvalidDocument);
                 }
             }
             else if (Array.IndexOf(StringArrayMembers, name) >= 0)
             {
                 if (member.Value.ValueKind != JsonValueKind.Array)
                 {
-                    throw new RakomiDiscoveryException($"The member {Show(name)} is not an array.");
+                    throw new RakomiDiscoveryException($"The member {Show(name)} is not an array.", InvalidDocument);
                 }
 
                 foreach (JsonElement item in member.Value.EnumerateArray())
                 {
                     if (item.ValueKind != JsonValueKind.String)
                     {
-                        throw new RakomiDiscoveryException($"The member {Show(name)} holds a value that is not a string.");
+                        throw new RakomiDiscoveryException($"The member {Show(name)} holds a value that is not a string.", InvalidDocument);
                     }
                 }
             }
@@ -754,6 +814,10 @@ public static class RakomiDiscovery
             Document = root.Clone(),
         };
     }
+
+    /// <summary>Whether two absolute URLs have the same scheme, host and port (<see cref="Uri"/> lowers the case of the first two).</summary>
+    private static bool SameOrigin(Uri a, Uri b)
+        => a.Scheme == b.Scheme && a.IdnHost == b.IdnHost && a.Port == b.Port;
 
     /// <summary>A URL member already checked by <see cref="ParseMetadata"/>; null when absent.</summary>
     private static Uri? Url(JsonElement obj, string name)
@@ -782,7 +846,7 @@ public static class RakomiDiscovery
             || !root.TryGetProperty("keys", out JsonElement keysElement)
             || keysElement.ValueKind != JsonValueKind.Array)
         {
-            throw new RakomiDiscoveryException("The JSON Web Key Set has no 'keys' array.");
+            throw new RakomiDiscoveryException("The JSON Web Key Set has no 'keys' array.", InvalidDocument);
         }
 
         List<RakomiJsonWebKey> keys = new();
@@ -790,14 +854,14 @@ public static class RakomiDiscovery
         {
             if (key.ValueKind != JsonValueKind.Object)
             {
-                throw new RakomiDiscoveryException("A member of the JSON Web Key Set is not a JSON object.");
+                throw new RakomiDiscoveryException("A member of the JSON Web Key Set is not a JSON object.", InvalidDocument);
             }
 
             foreach (string member in PrivateKeyMembers)
             {
                 if (key.TryGetProperty(member, out _))
                 {
-                    throw new RakomiDiscoveryException($"A key of the JSON Web Key Set carries the private member '{member}'.");
+                    throw new RakomiDiscoveryException($"A key of the JSON Web Key Set carries the private member '{member}'.", InvalidDocument);
                 }
             }
 
@@ -818,14 +882,14 @@ public static class RakomiDiscovery
 
         if (keys.Count == 0)
         {
-            throw new RakomiDiscoveryException("The JSON Web Key Set has no keys.");
+            throw new RakomiDiscoveryException("The JSON Web Key Set has no keys.", InvalidDocument);
         }
 
         return new RakomiJsonWebKeySet { Keys = keys, Document = root.Clone() };
     }
 
     private static string RequiredString(JsonElement obj, string name)
-        => OptionalString(obj, name) ?? throw new RakomiDiscoveryException($"The required member '{name}' is missing or empty.");
+        => OptionalString(obj, name) ?? throw new RakomiDiscoveryException($"The required member '{name}' is missing or empty.", InvalidDocument);
 
     private static string? OptionalString(JsonElement obj, string name)
     {
@@ -836,7 +900,7 @@ public static class RakomiDiscovery
 
         if (value.ValueKind != JsonValueKind.String)
         {
-            throw new RakomiDiscoveryException($"The member '{name}' is not a string.");
+            throw new RakomiDiscoveryException($"The member '{name}' is not a string.", InvalidDocument);
         }
 
         string text = value.GetString()!;
