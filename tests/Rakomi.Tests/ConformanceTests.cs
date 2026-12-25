@@ -6,7 +6,6 @@ using System.IO;
 using System.Linq;
 using System.Net;
 using System.Net.Http;
-using System.Runtime.CompilerServices;
 using System.Security.Cryptography;
 using System.Text;
 using System.Text.Json;
@@ -24,8 +23,8 @@ namespace Rakomi.Tests;
 /// </summary>
 public sealed class ConformanceTests
 {
-    internal static string Root([CallerFilePath] string here = "")
-        => Path.Combine(Path.GetDirectoryName(here)!, "..", "..", "conformance", "v1");
+    /// <summary>The copy beside the test assembly: in CI a source path is mapped to one that does not exist.</summary>
+    internal static string Root() => Path.Combine(AppContext.BaseDirectory, "conformance", "v1");
 
     internal static JsonElement Read(string path)
     {
