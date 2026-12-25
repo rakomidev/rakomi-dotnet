@@ -49,6 +49,7 @@ jobs:
 
       - uses: actions/setup-dotnet@0f4a354dd5547a28c70b7853dbd95d5b67886e73 # v6.1.0
         with:
+          dotnet-version: 8.0.x # the tests run on .NET 8 too
           global-json-file: global.json
 
       - name: Restore (locked)
