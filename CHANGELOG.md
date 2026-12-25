@@ -2,9 +2,24 @@
 
 ## Unreleased
 
-Breaking: a JSON Web Key Set in which a key carries the `oth` member (the private other-primes information of a
-multi-prime RSA key, RFC 7518 section 6.3.2.7) is refused with a `RakomiDiscoveryException`, like one that carries
-`d`, `p`, `q`, `dp`, `dq`, `qi` or `k`. Before, such a set was returned as it was.
+The full sign-in flow: `RakomiClient`. Breaking for `RakomiDiscovery`: endpoints on another origin and a key set that
+carries `oth` are refused.
+
+- `RakomiClient` with `DiscoverAsync`, `BuildAuthorizationRequestAsync` (PKCE S256, state, nonce), `ValidateCallbackAsync`
+  (constant-time state, RFC 9207 `iss`), `ExchangeCodeAsync` (ID token verification with the nonce), `RefreshTokenAsync`
+  (rotation required; one immediate retry of a lost answer, then `auth/refresh_outcome_unknown`; a request that was never
+  sent keeps its token; concurrent calls with one token share one request), `RevokeTokenAsync` (RFC 7009),
+  `BuildEndSessionUrlAsync` and `VerifyAccessTokenAsync` (RS256, PS256, ES256; the key's own algorithm; exact `iss`; `aud`;
+  `typ` `at+jwt`).
+- Every failure is a `RakomiException` with a stable `Code`. `RakomiDiscoveryException` is one of them; its messages,
+  constructors and `StatusCode` are as before.
+- Breaking: `RakomiDiscovery.DiscoverAsync` refuses a document whose `jwks_uri` or any `*_endpoint` other than
+  `authorization_endpoint` and `end_session_endpoint` is not on the origin (scheme, host, port) the document was read
+  from, so a client secret, a code or a token never goes to another host.
+- Breaking: a JSON Web Key Set in which a key carries the `oth` member (the private other-primes information of a
+  multi-prime RSA key, RFC 7518 section 6.3.2.7) is refused with a `RakomiDiscoveryException`, like one that carries
+  `d`, `p`, `q`, `dp`, `dq`, `qi` or `k`. Before, such a set was returned as it was.
+- The shared `HttpClient` keeps no cookies.
 
 ## 0.2.5
 

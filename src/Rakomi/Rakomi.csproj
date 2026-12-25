@@ -3,7 +3,7 @@
     <TargetFramework>net8.0</TargetFramework>
     <PackageId>Rakomi</PackageId>
     <RootNamespace>Rakomi</RootNamespace>
-    <Description>OpenID Connect discovery for Rakomi: fetches and validates the provider metadata and the JSON Web Key Set of a Rakomi issuer.</Description>
+    <Description>The authorization code flow with PKCE, token refresh with rotation, revocation, logout and access-token verification for Rakomi, with RFC 8414 and OpenID Connect discovery.</Description>
     <GenerateDocumentationFile>true</GenerateDocumentationFile>
     <IsAotCompatible>true</IsAotCompatible>
   </PropertyGroup>

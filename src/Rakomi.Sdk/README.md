@@ -1,8 +1,8 @@
 # Rakomi.Sdk
 
-The Rakomi SDK for .NET. This is an early release: today it brings in the
-[`Rakomi`](https://www.nuget.org/packages/Rakomi) package, which provides OpenID Connect discovery
-(`RakomiDiscovery.DiscoverAsync`). Further parts of the SDK will ship in later versions of this package.
+The Rakomi SDK for .NET as one package. It brings in the [`Rakomi`](https://www.nuget.org/packages/Rakomi) package: sign-in
+with the authorization code flow and PKCE, token refresh, revocation and logout, access-token verification in an API, and
+discovery. Its README has the details.
 
 ```sh
 dotnet add package Rakomi.Sdk
@@ -11,8 +11,17 @@ dotnet add package Rakomi.Sdk
 ```csharp
 using Rakomi;
 
-RakomiDiscoveryResult result = await RakomiDiscovery.DiscoverAsync(new Uri("https://api.rakomi.com/t/tn_…"));
-Console.WriteLine(result.Metadata.Issuer);
+RakomiClient client = new(new RakomiClientOptions
+{
+    Issuer = "https://api.rakomi.com/t/tn_…",
+    ClientId = clientId,
+    ClientSecret = clientSecret, // leave out for a public client
+});
+
+RakomiAuthorizationRequest request = await client.BuildAuthorizationRequestAsync("https://app.example.com/callback");
+// Keep request.State, request.Nonce and request.CodeVerifier in the session, redirect to request.Url.AbsoluteUri; then:
+string code = await client.ValidateCallbackAsync(queryString, state);
+RakomiTokenSet tokens = await client.ExchangeCodeAsync(code, codeVerifier, "https://app.example.com/callback", nonce);
 ```
 
 The issuer is the one of the environment whose tokens you accept, exactly as its tokens carry it in `iss`.
