@@ -113,7 +113,11 @@ public sealed class ConnectionTests : IDisposable
         using RSA key = RSA.Create(2048);
         CertificateRequest request = new("CN=localhost", key, HashAlgorithmName.SHA256, RSASignaturePadding.Pkcs1);
         using X509Certificate2 created = request.CreateSelfSigned(DateTimeOffset.UtcNow.AddDays(-1), DateTimeOffset.UtcNow.AddDays(1));
+#if NET9_0_OR_GREATER
         using X509Certificate2 certificate = X509CertificateLoader.LoadPkcs12(created.Export(X509ContentType.Pfx), null);
+#else
+        using X509Certificate2 certificate = new(created.Export(X509ContentType.Pfx));
+#endif
         Accept(async stream =>
         {
             await using SslStream tls = new(stream);
