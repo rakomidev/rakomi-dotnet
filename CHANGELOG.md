@@ -1,6 +1,6 @@
 # Changelog
 
-## Unreleased
+## 0.3.0
 
 The full sign-in flow: `RakomiClient`. Breaking for `RakomiDiscovery`: endpoints on another origin and a key set that
 carries `oth` are refused.
